@@ -715,19 +715,47 @@ class PreviewToolbarMixin:
 
     # → REF TB-DOC-25
     def _on_max_width_changed(self, spin):
-        # F94: persist the maximum preview width (0 = unlimited)
-        # and clamp the live column immediately.
+        # F94: stage the new value and wait briefly (350 ms) before
+        # committing it, so typing digits like "7" -> "70" -> "700"
+        # never triggers mid-typing size-allocate clamping or config
+        # write storms.
         try:
             value = max(0, min(8000, int(spin.get_value())))
-            if value == getattr(self, "_conf_preview_max_width", 0):
+            cur_pending = getattr(
+                self, "_pending_max_width",
+                getattr(self, "_conf_preview_max_width", 0))
+            if (value == cur_pending
+                    and getattr(self, "_maxwidth_timer_id", None) is not None):
                 return
+            if (value == getattr(self, "_conf_preview_max_width", 0)
+                    and getattr(self, "_maxwidth_timer_id", None) is None):
+                return
+            self._pending_max_width = value
+            if getattr(self, "_maxwidth_timer_id", None) is not None:
+                GLib.source_remove(self._maxwidth_timer_id)
+            self._maxwidth_timer_id = GLib.timeout_add(
+                350, self._on_max_width_quiet)
+        except Exception as e:
+            dbg("toolbar/_on_max_width_changed: suppressed: %s" % e)
+
+    def _on_max_width_quiet(self):
+        self._maxwidth_timer_id = None
+        if getattr(self, "_destroyed", False):
+            return False
+        try:
+            value = getattr(self, "_pending_max_width", None)
+            if value is None:
+                return False
+            self._pending_max_width = None
+            if value == getattr(self, "_conf_preview_max_width", 0):
+                return False
             self._conf_preview_max_width = value
             self._config_save()
             self._apply_max_width()
-            # F96: refresh the stateful header arrow.
             self._update_maxw_button()
         except Exception as e:
-            dbg("toolbar/_on_max_width_changed: suppressed: %s" % e)
+            dbg("toolbar/_on_max_width_quiet: suppressed: %s" % e)
+        return False
 
     def _on_toggle_accel(self, group, accelerable, key, mods):
         # F66: the toggle hides the whole shell (column + aux),

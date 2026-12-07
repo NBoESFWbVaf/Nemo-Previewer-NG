@@ -257,8 +257,13 @@ class PreviewPanel(PreviewToolbarMixin, MediaRendererMixin, DocsRendererMixin,
         self._pdf_page_label = None
         self._pdf_count = 0
         # F68/F11: live waterfall items (set to a LIST by
-        # _render_font) – re-rendered on column resize.
+        # _render_font) – re-rendered asynchronously on resize.
         self._font_wf = None
+        self._font_scale_gen = 0
+        self._font_scale_timer = None
+        # F96: cached stateful arrow state (None/True/False) so
+        # _update_maxw_button only touches the icon on real flips.
+        self._maxw_expanded = None
         # → REF PAN-F12-1
         self._conf_show_at_start = True
         # F48: folder preview with contents list is the mandatory
@@ -348,6 +353,8 @@ class PreviewPanel(PreviewToolbarMixin, MediaRendererMixin, DocsRendererMixin,
         self._spacing_render_id = None
         # B12: pending quiet re-render of the font size spin.
         self._textsize_render_id = None
+        # F94: pending quiet apply of the maximum-width spin.
+        self._maxwidth_timer_id = None
         # F2: pending debounced heavy render (selection quiet).
         self._pending_render_id = None
         self._config_load()
@@ -775,7 +782,15 @@ class PreviewPanel(PreviewToolbarMixin, MediaRendererMixin, DocsRendererMixin,
         self._pdf_gen += 1
         # K12: incremental resize passes abort as well.
         self._pdf_scale_gen += 1
-        # F68: drop the font waterfall state as well.
+        # F68: drop the font waterfall state and cancel any queued
+        # async waterfall rescale for the torn-down preview.
+        self._font_scale_gen += 1
+        if getattr(self, "_font_scale_timer", None) is not None:
+            try:
+                GLib.source_remove(self._font_scale_timer)
+            except Exception as e:
+                dbg("panel/_clear_content: suppressed: %s" % e)
+            self._font_scale_timer = None
         self._font_wf = None
         # F24: was the just torn-down preview a text preview?
         self._last_textish = False
@@ -982,7 +997,11 @@ class PreviewPanel(PreviewToolbarMixin, MediaRendererMixin, DocsRendererMixin,
             height = allocation.height
             # F94: the divider cannot drag the column past the
             # configured maximum (checked on every allocation).
-            self._apply_max_width()
+            # If the clamp actually moved the divider, wait for the
+            # settled allocation before scaling images/PDFs/fonts.
+            if self._apply_max_width():
+                self._update_maxw_button()
+                return
             # F96: the stateful header arrow follows the live
             # state on every allocation.
             self._update_maxw_button()
@@ -997,7 +1016,8 @@ class PreviewPanel(PreviewToolbarMixin, MediaRendererMixin, DocsRendererMixin,
             self._render_width = width
             self._apply_scale()
             self._apply_pdf_scale()
-            # F68: the font waterfall re-renders at the new width.
+            # F68: the font waterfall re-renders asynchronously at
+            # the settled width.
             self._apply_font_scale()
         except Exception as e:
             dbg("panel/_on_content_size_allocate: suppressed: %s" % e)
@@ -1489,6 +1509,19 @@ class PreviewPanel(PreviewToolbarMixin, MediaRendererMixin, DocsRendererMixin,
             except Exception as e:
                 dbg("panel/_on_panel_destroy: suppressed: %s" % e)
             self._textsize_render_id = None
+        if getattr(self, "_maxwidth_timer_id", None) is not None:
+            try:
+                GLib.source_remove(self._maxwidth_timer_id)
+            except Exception as e:
+                dbg("panel/_on_panel_destroy: suppressed: %s" % e)
+            self._maxwidth_timer_id = None
+        self._font_scale_gen += 1
+        if getattr(self, "_font_scale_timer", None) is not None:
+            try:
+                GLib.source_remove(self._font_scale_timer)
+            except Exception as e:
+                dbg("panel/_on_panel_destroy: suppressed: %s" % e)
+            self._font_scale_timer = None
         if self._playbin is not None:
             try:
                 self._playbin.get_bus().remove_signal_watch()
@@ -1618,6 +1651,7 @@ class PreviewPanel(PreviewToolbarMixin, MediaRendererMixin, DocsRendererMixin,
                         self._aux_outer_hold = False
                 except Exception as e:
                     dbg("panel/_aux_calibrate: suppressed: %s" % e)
+        self._update_maxw_button()
         return False
 
     def _on_aux_dragged(self, paned, param):
@@ -1632,6 +1666,7 @@ class PreviewPanel(PreviewToolbarMixin, MediaRendererMixin, DocsRendererMixin,
         if self._aux_key is not None:
             self._aux_manual_width = new_pos
         self._aux_width = new_pos + self._aux_handle_px()
+        self._update_maxw_button()
         dbg("panel/aux: divider at %d px" % new_pos)
 
     def _on_aux_outer_moved(self, paned, param):
@@ -1732,6 +1767,7 @@ class PreviewPanel(PreviewToolbarMixin, MediaRendererMixin, DocsRendererMixin,
         if self._aux_calib_hid is None:
             self._aux_calib_hid = self._aux_shell.connect(
                 "size-allocate", self._on_aux_calib_alloc)
+        self._update_maxw_button()
         dbg("panel/aux: open %r" % key)
 
     def _close_aux(self):
@@ -1757,6 +1793,7 @@ class PreviewPanel(PreviewToolbarMixin, MediaRendererMixin, DocsRendererMixin,
             except Exception as e:
                 dbg("panel/_close_aux: suppressed: %s" % e)
         self._aux_width = 0
+        self._update_maxw_button()
 
     # → REF PAN-AUX-3
     def _aux_on_render(self):
@@ -2048,89 +2085,148 @@ class PreviewPanel(PreviewToolbarMixin, MediaRendererMixin, DocsRendererMixin,
             dbg("Start setting: preview column stays hidden "
                 "at start")
 
+    # → REF PAN-MAXW-0
+    def _aux_width_active(self):
+        # Active width of the open secondary column + handle (0 when
+        # closed) so preview-width math never confuses aux+preview
+        # with an expanded preview column.
+        if getattr(self, "_aux_key", None) is None:
+            return 0
+        return max(0, int(getattr(self, "_aux_width", 0)))
+
+    def _live_preview_width(self, parent=None):
+        # True live width of the preview column alone (excluding any
+        # open aux column such as Settings).
+        if parent is None:
+            parent = self._host_paned()
+        if parent is None:
+            return 0
+        total = parent.get_allocated_width()
+        if total <= 0:
+            return 0
+        return max(0, total - parent.get_position()
+                   - self._aux_width_active())
+
+    def _effective_max_width(self):
+        # Configured maximum width (0 = unlimited). A positive cap
+        # below PANEL_MIN_WIDTH cannot physically shrink the pane,
+        # so floor it at PANEL_MIN_WIDTH to prevent clamp fights.
+        mx = int(getattr(self, "_conf_preview_max_width", 0))
+        if mx <= 0:
+            return 0
+        return max(mx, PANEL_MIN_WIDTH)
+
+    def _effective_base_width(self):
+        # Configured base width, capped by any active maximum so
+        # reset and max-width clamp never fight each other.
+        base = max(PANEL_MIN_WIDTH, int(self._panel_width))
+        mx = self._effective_max_width()
+        if mx > 0:
+            return min(base, mx)
+        return base
+
+    def _set_preview_width(self, target_w, parent=None):
+        # Move the outer divider to give the preview column target_w
+        # px while keeping an open aux column at its width and
+        # reserving a minimum strip for Nemo's file pane.
+        # Returns True if the divider position actually moved.
+        if parent is None:
+            parent = self._host_paned()
+        if parent is None:
+            return False
+        total = parent.get_allocated_width()
+        if total <= 0:
+            return False
+        aux_w = self._aux_width_active()
+        min_pos = min(120, max(0, total - PANEL_MIN_WIDTH - aux_w))
+        new_pos = max(min_pos, total - int(target_w) - aux_w)
+        old_pos = parent.get_position()
+        if new_pos == old_pos:
+            return False
+        # F66/1.2.4: the outer hook skips our own programmatic move
+        # (only arm the hold flag when the hook is actually connected).
+        armed = getattr(self, "_aux_outer_hid", None) is not None
+        if armed:
+            self._aux_outer_hold = True
+        parent.set_position(new_pos)
+        if parent.get_position() == old_pos:
+            if armed:
+                self._aux_outer_hold = False
+            return False
+        return True
+
     # → REF PAN-MAXW-1
     def _apply_max_width(self):
         # F94: cap the preview column at the configured maximum –
         # the divider simply cannot drag it wider; 0 = unlimited.
+        # Returns True when the divider had to be clamped back.
         try:
-            mx = int(getattr(self, "_conf_preview_max_width", 0))
+            mx = self._effective_max_width()
             if mx <= 0:
-                return
+                return False
             parent = self._host_paned()
             if parent is None:
-                return
-            cur = parent.get_allocated_width() - parent.get_position()
-            if cur <= mx:
-                return
-            # F66: an open aux column keeps its width; the outer
-            # hook skips our own move (1.2.4).
-            right = mx + getattr(self, "_aux_width", 0)
-            old_pos = parent.get_position()
-            self._aux_outer_hold = True
-            parent.set_position(max(0, parent.get_allocated_width()
-                                    - right))
-            if parent.get_position() == old_pos:
-                self._aux_outer_hold = False
-            dbg("panel/max_width: %d px -> %d px" % (cur, mx))
+                return False
+            cur = self._live_preview_width(parent)
+            if cur <= mx + 2:
+                return False
+            moved = self._set_preview_width(mx, parent)
+            if moved:
+                dbg("panel/max_width: %d px -> %d px" % (cur, mx))
+            return moved
         except Exception as e:
             dbg("panel/_apply_max_width: suppressed: %s" % e)
+            return False
 
     # → REF PAN-MAXW-2
     def _on_max_width_clicked(self, *a):
         # F95: snap the preview column to the configured maximum
         # width; 0 (no maximum) makes it a no-op.
-        # F96: the button is stateful – while the column is wider
-        # than the configured width it shows a RIGHT arrow and the
-        # click resets the column to the configured width instead.
+        # F96: the button is stateful – while the preview column
+        # itself (excluding an open aux column) is wider than the
+        # configured width it shows a RIGHT arrow and resets instead.
         try:
             parent = self._host_paned()
-            cur = 0
-            if parent is not None:
-                cur = (parent.get_allocated_width()
-                       - parent.get_position())
-            if cur > int(self._panel_width):
+            if parent is None:
+                return
+            cur = self._live_preview_width(parent)
+            base = self._effective_base_width()
+            if cur > base + 4:
                 dbg("panel/max_width: expanded (%d px) -> reset"
                     % cur)
                 self._on_reset_width_clicked(*a)
                 return
-            mx = int(getattr(self, "_conf_preview_max_width", 0))
-            if mx <= 0 or parent is None:
-                dbg("panel/max_width: snap ignored (no maximum)")
+            mx = self._effective_max_width()
+            if mx <= 0 or mx <= base:
+                dbg("panel/max_width: snap ignored (no usable maximum)")
+                self._update_maxw_button()
                 return
-            total = parent.get_allocated_width()
-            right = mx + getattr(self, "_aux_width", 0)
-            old_pos = parent.get_position()
-            self._aux_outer_hold = True
-            parent.set_position(max(0, total - right))
-            if parent.get_position() == old_pos:
-                self._aux_outer_hold = False
+            self._set_preview_width(mx, parent)
+            self._update_maxw_button()
             dbg("panel/max_width: snap to %d px" % mx)
         except Exception as e:
             dbg("panel/_on_max_width_clicked: suppressed: %s" % e)
 
     # → REF PAN-MAXW-3
     def _update_maxw_button(self, *a):
-        # F96: the stateful header arrow mirrors the live column
-        # state: collapsed (column at or below the configured
-        # width) it shows a LEFT arrow (a click snaps to the
-        # maximum width); expanded it shows a RIGHT arrow (a
-        # click resets to the configured width). Called on every
-        # content allocation, after the click handlers and from
-        # the width settings handlers.
+        # F96: the stateful header arrow mirrors the live preview
+        # column state (excluding an open aux column): collapsed it
+        # shows a LEFT arrow (snap to maximum); expanded it shows a
+        # RIGHT arrow (reset to configured width).
         # B36: only the icon of the persistent image is swapped
-        # (set_from_icon_name) – never a new image widget, whose
-        # fresh child would stay hidden in the shown button.
+        # (set_from_icon_name), and only on real state transitions.
         try:
             img = getattr(self, "_btn_maxw_img", None)
             btn = getattr(self, "_btn_maxw", None)
             if img is None or btn is None:
                 return
-            cur = 0
-            parent = self._host_paned()
-            if parent is not None:
-                cur = (parent.get_allocated_width()
-                       - parent.get_position())
-            if cur > int(self._panel_width):
+            cur = self._live_preview_width()
+            base = self._effective_base_width()
+            expanded = cur > base + 4
+            if expanded == getattr(self, "_maxw_expanded", None):
+                return
+            self._maxw_expanded = expanded
+            if expanded:
                 img.set_from_icon_name(
                     pick_icon(("go-next-symbolic", "go-next"),
                               "go-next"),
@@ -2155,16 +2251,10 @@ class PreviewPanel(PreviewToolbarMixin, MediaRendererMixin, DocsRendererMixin,
             if parent is None:
                 return
             total = parent.get_allocated_width()
-            if total > self._panel_width + 100:
-                # F66: an open aux column keeps its width - only
-                # the panel side is reset to the configured width.
-                old_pos = parent.get_position()
-                # 1.2.4: the outer hook skips our own move.
-                self._aux_outer_hold = True
-                parent.set_position(
-                    total - self._panel_width - self._aux_width)
-                if parent.get_position() == old_pos:
-                    self._aux_outer_hold = False
+            base = self._effective_base_width()
+            aux_w = self._aux_width_active()
+            if total > base + 100 or (aux_w and total > PANEL_MIN_WIDTH):
+                self._set_preview_width(base, parent)
         except Exception as e:
             dbg("panel/_apply_panel_width_live: suppressed: %s" % e)
 
@@ -2176,13 +2266,12 @@ class PreviewPanel(PreviewToolbarMixin, MediaRendererMixin, DocsRendererMixin,
             parent = self._host_paned()
             if parent is None:
                 return
-            # 0.52.1: compare the LIVE column width, not
-            # _panel_width – dragging never updates it (0.41.0).
-            cur = parent.get_allocated_width() - parent.get_position()
-            if cur == self._panel_width:
+            cur = self._live_preview_width(parent)
+            base = self._effective_base_width()
+            if abs(cur - base) <= 2:
+                self._update_maxw_button()
                 return
-            dbg("panel/reset_width: %d px -> %d px"
-                % (cur, self._panel_width))
+            dbg("panel/reset_width: %d px -> %d px" % (cur, base))
             self._apply_panel_width_live()
             # F96: refresh the stateful arrow right away (the
             # allocation callback covers it, this is immediate).

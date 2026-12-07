@@ -2911,13 +2911,14 @@ def _font_known(font_map, family):
 
 # → REF TXT-DOC-97
 def _font_waterfall_pixbuf(family, fctx, fg, text, target_w):
-    # Waterfall surface at DOUBLE the current preview width –
-    # scaled down for display; the wrap follows the column (F68).
-    s = 2
-    surf_w = max(200, target_w * s)
-    pad = 8 * s
+    # Waterfall surface at native 1x logical width – sharp Pango
+    # hinting, 4x fewer pixels than 2x supersampling, and wrap
+    # inset by 2*pad so right-edge glyphs never clip (F68).
+    surf_w = max(160, int(target_w))
+    pad = 8
+    wrap_w = max(80, surf_w - 2 * pad)
     tag_fd = Pango.FontDescription()
-    tag_fd.set_size(9 * Pango.SCALE * s)
+    tag_fd.set_size(9 * Pango.SCALE)
     pairs = []
     total_h = 2 * pad
     for size in _FONT_SIZES:
@@ -2926,31 +2927,36 @@ def _font_waterfall_pixbuf(family, fctx, fg, text, target_w):
         tag_l.set_text(_("%d pt") % size, -1)
         text_fd = Pango.FontDescription()
         text_fd.set_family(family)
-        text_fd.set_size(size * Pango.SCALE * s)
+        text_fd.set_size(size * Pango.SCALE)
         text_l = Pango.Layout.new(fctx)
         text_l.set_font_description(text_fd)
         # F12: the sample text comes from the configuration –
         # editable in the "Fonts" section (→ REF TXT-FONT-2).
         text_l.set_text(text, -1)
-        text_l.set_width(surf_w * Pango.SCALE)
+        text_l.set_width(wrap_w * Pango.SCALE)
         text_l.set_wrap(Pango.WrapMode.WORD_CHAR)
         pairs.append((tag_l, text_l))
         total_h += tag_l.get_pixel_size()[1]
         total_h += text_l.get_pixel_size()[1]
-        total_h += 6 * s
-    surf = cairo.ImageSurface(cairo.FORMAT_ARGB32, surf_w, total_h)
+        total_h += 6
+    surf_h = max(1, min(total_h, MAX_IMAGE_HEIGHT * 2))
+    surf = cairo.ImageSurface(cairo.FORMAT_ARGB32, surf_w, surf_h)
     cr = cairo.Context(surf)
     y = pad
     for tag_l, text_l in pairs:
+        if y >= surf_h:
+            break
         cr.set_source_rgba(fg[0], fg[1], fg[2], 0.55)
         cr.move_to(pad, y)
         PangoCairo.show_layout(cr, tag_l)
         y += tag_l.get_pixel_size()[1]
+        if y >= surf_h:
+            break
         cr.set_source_rgba(fg[0], fg[1], fg[2], 1.0)
         cr.move_to(pad, y)
         PangoCairo.show_layout(cr, text_l)
-        y += text_l.get_pixel_size()[1] + 6 * s
-    return Gdk.pixbuf_get_from_surface(surf, 0, 0, surf_w, total_h)
+        y += text_l.get_pixel_size()[1] + 6
+    return Gdk.pixbuf_get_from_surface(surf, 0, 0, surf_w, surf_h)
 
 
 # ============================ Renderer: text ================================
@@ -5204,39 +5210,82 @@ class TextRendererMixin:
             self._font_wf.append({"family": family, "fctx": fctx,
                                   "fg": fg,
                                   "text": self._conf_font_sample_text,
-                                  "img": img, "last_w": -1})
+                                  "img": img, "scroll": scroll,
+                                  "last_w": -1})
         if len(faces) > _TTC_FACE_CAP:
             pack_hint(self._content,
                       _("First %d of %d fonts – the rest is not shown.")
                       % (_TTC_FACE_CAP, len(faces)))
-        self._apply_font_scale()
+        self._apply_font_scale(immediate=True)
 
     # → REF TXT-DOC-98
-    def _apply_font_scale(self):
-        # One live item per face (F11) – every waterfall of the
-        # preview re-wraps on its own (F68).
-        for wf in self._font_wf or ():
+    def _apply_font_scale(self, immediate=False):
+        # Generation-guarded, debounced async waterfall rescale
+        # (same non-blocking discipline as _apply_scale / _apply_pdf_scale):
+        # never rasterizes synchronously inside size-allocate, so
+        # rapid width toggles collapse into ONE render at the settled
+        # column width and GTK3 never drops the follow-up relayout.
+        if not self._font_wf:
+            return
+        self._font_scale_gen = getattr(self, "_font_scale_gen", 0) + 1
+        gen = self._font_scale_gen
+        old_timer = getattr(self, "_font_scale_timer", None)
+        if old_timer is not None:
             try:
-                target = self._preview_width()
-                # Same 8 px threshold as the PDF pages: no re-render
-                # per pixel while dragging the divider.
-                if abs(target - wf["last_w"]) < 8:
-                    continue
+                GLib.source_remove(old_timer)
+            except Exception as e:
+                dbg("text/_apply_font_scale: suppressed: %s" % e)
+            self._font_scale_timer = None
+        if immediate:
+            GLib.idle_add(self._font_scale_start, gen)
+        else:
+            self._font_scale_timer = GLib.timeout_add(
+                50, self._font_scale_start, gen)
+
+    def _font_scale_start(self, gen):
+        self._font_scale_timer = None
+        if (getattr(self, "_destroyed", False)
+                or gen != getattr(self, "_font_scale_gen", 0)
+                or not self._font_wf):
+            return False
+        target = self._preview_width()
+        GLib.idle_add(self._font_scale_step, 0, target, gen)
+        return False
+
+    def _font_scale_step(self, i, target, gen):
+        if (getattr(self, "_destroyed", False)
+                or gen != getattr(self, "_font_scale_gen", 0)):
+            return False
+        wfs = self._font_wf or []
+        if i >= len(wfs):
+            return False
+        wf = wfs[i]
+        try:
+            # Same 8 px threshold as PDF pages: skip tiny jitter.
+            if abs(target - wf["last_w"]) >= 8:
                 wf["last_w"] = target
                 pb = _font_waterfall_pixbuf(
                     wf["family"], wf["fctx"], wf["fg"], wf["text"],
                     target)
                 sw, sh = pb.get_width(), pb.get_height()
-                # Downscale to fit, never upscale; the height cap
-                # keeps the old _scaled_image behavior (R3).
-                f = min(float(target) / sw, 1.0)
+                # Native 1x pixbuf rarely needs scaling; only shrink
+                # if it exceeds target width or MAX_IMAGE_HEIGHT.
+                f = min(float(target) / max(1, sw), 1.0)
                 if f * sh > MAX_IMAGE_HEIGHT:
-                    f = float(MAX_IMAGE_HEIGHT) / sh
-                wf["img"].set_from_pixbuf(pb.scale_simple(
-                    max(1, int(sw * f)), max(1, int(sh * f)),
-                    GdkPixbuf.InterpType.BILINEAR))
-            except Exception as e:
-                dbg("text/_apply_font_scale: suppressed: %s" % e)
+                    f = float(MAX_IMAGE_HEIGHT) / max(1, sh)
+                if f < 0.999:
+                    pb = pb.scale_simple(
+                        max(1, int(sw * f)), max(1, int(sh * f)),
+                        GdkPixbuf.InterpType.BILINEAR)
+                wf["img"].set_from_pixbuf(pb)
+                wf["img"].queue_resize()
+                scroll = wf.get("scroll")
+                if scroll is not None:
+                    scroll.queue_resize()
+        except Exception as e:
+            dbg("text/_font_scale_step: suppressed: %s" % e)
+        GLib.idle_add(self._font_scale_step, i + 1, target, gen)
+        return False
 
 
 PREVIEWER_VERSION = "1.24.2"

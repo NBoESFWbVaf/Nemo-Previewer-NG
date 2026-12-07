@@ -17,6 +17,9 @@ All notable changes to the Nemo Previewer are documented in this file. Format: [
 - S2: enforce strict Content-Security-Policy at the start of `<head>` in EML HTML preview and print, harden attribute/CSS sanitization against HTML-entity obfuscation and protocol-relative URLs, strip attacker CSP/refresh meta tags, and restrict `cid:` inline images to passive raster MIME types.
 - S3: connect `decide-policy` navigation blocker to the offscreen Markdown print WebView with an isolated print `base_uri`, block `NEW_WINDOW_ACTION` unconditionally, and restrict empty-`base_uri` fallback to `about:blank`.
 - S4: enforce `realpath`/`commonpath` containment and full HTML escaping for Markdown embeds, wikilinks and local `<img>` paths, and harden EML attachment filenames and extraction (`lexists` + `O_CREAT | O_EXCL | O_NOFOLLOW`).
+- S5: bound decompressed stream reads, archive member counts and entry sizes for `.deb`/`.pkg.tar.*` packages (including PAX extended headers and `.PKGINFO` prefix handling) and pre-validate WOFF1 table directories against a 64 MB total cap before zlib decompression.
+- Max-width & header arrow with open secondary column (F94/F96): subtract active `_aux_width` when measuring the live preview column width so opening Settings never flips the maximize arrow to reset or triggers an inverted clamp; cache arrow icon state, debounce the maximum-width spin (350 ms) and reserve space for Nemo's file pane.
+- Font waterfall resize responsiveness (F68): render font waterfalls at native 1× resolution with proper right-edge wrap margin and schedule `_apply_font_scale` asynchronously (50 ms debounce, generation-guarded per-face idle stepping and explicit `queue_resize()` outside `size-allocate`).
 
 ### Removed
 
