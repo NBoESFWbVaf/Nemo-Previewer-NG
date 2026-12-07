@@ -1,6 +1,0 @@
-{
-  "name": "Nemo Previewer NG",
-  "description": "A Python extension for the Nemo file browser that provides docked file previews.",
-  "requestFramePermissions": [],
-  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
-}

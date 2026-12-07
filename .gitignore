@@ -218,3 +218,16 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# Workspace & web build scaffolding (not part of Nemo Previewer NG)
+.aistudio/
+.env.example
+bun.lock
+index.html
+metadata.json
+node_modules/
+package.json
+package-lock.json
+src/
+tsconfig.json
+vite.config.ts
