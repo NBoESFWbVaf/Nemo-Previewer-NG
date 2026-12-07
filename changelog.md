@@ -9,21 +9,53 @@ All notable changes to the Nemo Previewer are documented in this file. Format: [
 - Repo cleanup (user decision): the flat module copies in the repository root are gone – the seven `previewer_*.py` modules, `REFERENCE.md` and `po/de.po` live only in the subfolder `nemo-previewer-modules/`, as in the 1.0.0 release tree. The root keeps the entry point `previewer.py`, the docs and the pot file. The INSTALL copy steps now source the modules and the translation catalog from the subfolder (they had referenced root paths that the 1.0.0 tree no longer had). No code change, no version bump – the deployment layout is untouched.
 - Repo cleanup (user decision, follow-up): the two unused duplicate copies `previewer_render_select.py` and `previewer_render_util.py` in `nemo-previewer-modules/` are gone. They were byte-identical leftovers of the module-split era, imported by nothing (the code imports `previewer_select` and `previewer_util`); both were verified byte-identical to the current 1.19.3 modules immediately before deletion, so nothing newer was lost. The real modules are untouched. No code change, no version bump – the deployment layout is untouched.
 
-## \[1.24.2\] – 2026-12-07
+## \[1.24.8\] – 2026-12-07
 
 ### Fixed
 
-- S1: enforce strict Content-Security-Policy in Markdown HTML preview and print unconditionally (including default mode without Mermaid/MathJax) and strip dangerous raw HTML tags (`<script>`, `<iframe>`, `<object>`, `<embed>`, `<base>`, `<link>`, `<meta http-equiv>`).
-- S2: enforce strict Content-Security-Policy at the start of `<head>` in EML HTML preview and print, harden attribute/CSS sanitization against HTML-entity obfuscation and protocol-relative URLs, strip attacker CSP/refresh meta tags, and restrict `cid:` inline images to passive raster MIME types.
-- S3: connect `decide-policy` navigation blocker to the offscreen Markdown print WebView with an isolated print `base_uri`, block `NEW_WINDOW_ACTION` unconditionally, and restrict empty-`base_uri` fallback to `about:blank`.
-- S4: enforce `realpath`/`commonpath` containment and full HTML escaping for Markdown embeds, wikilinks and local `<img>` paths, and harden EML attachment filenames and extraction (`lexists` + `O_CREAT | O_EXCL | O_NOFOLLOW`).
-- S5: bound decompressed stream reads, archive member counts and entry sizes for `.deb`/`.pkg.tar.*` packages (including PAX extended headers and `.PKGINFO` prefix handling) and pre-validate WOFF1 table directories against a 64 MB total cap before zlib decompression.
-- Max-width & header arrow with open secondary column (F94/F96): subtract active `_aux_width` when measuring the live preview column width so opening Settings never flips the maximize arrow to reset or triggers an inverted clamp; cache arrow icon state, debounce the maximum-width spin (350 ms) and reserve space for Nemo's file pane.
-- Font waterfall resize responsiveness (F68): render font waterfalls at native 1× resolution with proper right-edge wrap margin and schedule `_apply_font_scale` asynchronously (50 ms debounce, generation-guarded per-face idle stepping and explicit `queue_resize()` outside `size-allocate`).
+- S6: replace the 64 KB UTF-8 substring check in `_xml_dtd_rejected` with chunked `xml.parsers.expat` prolog handlers rejecting `<!DOCTYPE`, entity/notation/attlist/element declarations and external entity references across all encodings (including UTF-16LE/BE with and without BOM, ISO-8859-1 and > 64 KB comment/PI padding) while stopping immediately at the root element and avoiding false positives in CDATA.
+- FB2 preview (`_fb2_data`): fix `ElementTree.fromstring(raw).getroot()` raising `AttributeError` on valid `.fb2` files (`fromstring` already returns the root `Element`).
+
+## \[1.24.7\] – 2026-12-07
+
+### Fixed
+
+- Max-width & header arrow with open secondary column (F94/F96): subtract active `_aux_width` when measuring the live preview column width so opening Settings never flips the maximize arrow to reset or triggers an inverted clamp; cache arrow icon state, debounce the maximum-width spin (350 ms) with staged pending value, reserve space for Nemo's file pane, and avoid dangling `_aux_outer_hold`.
+- Font waterfall resize responsiveness (F68): render font waterfalls at native 1× resolution with proper right-edge wrap margin and defensive height cap, and schedule `_apply_font_scale` asynchronously (50 ms debounce, generation-guarded per-face idle stepping and explicit `queue_resize()` outside `size-allocate`).
+
+## \[1.24.6\] – 2026-12-07
+
+### Fixed
+
+- S5: bound decompressed stream reads (8 MB control / 64 MB data), archive member counts (5,000 tar / 64 ar) and entry sizes for `.deb`/`.pkg.tar.*` packages (including PAX extended header bombs, negative `ar` sizes, symlink rejection and `.PKGINFO` leading-dot preservation) and pre-validate WOFF1 table directories against a 64 MB total cap before zlib decompression.
+
+## \[1.24.5\] – 2026-12-07
+
+### Fixed
+
+- S4: enforce `realpath`/`commonpath` containment and full HTML escaping for Markdown embeds, wikilinks and local `<img>` paths (including quoted `>` inside attributes and linear O(N) scanning), and harden EML attachment filenames (control chars, Unicode BiDi overrides, ≤ 200 UTF-8 bytes) and extraction (`lexists` + `O_CREAT | O_EXCL | O_NOFOLLOW`).
 
 ### Removed
 
 - Legacy duplicate directory `nemo-previewer-modules/` and `nemo-previewer.pot` removed; workspace build scaffolding added to `.gitignore`.
+
+## \[1.24.4\] – 2026-12-07
+
+### Fixed
+
+- S3: connect `decide-policy` navigation blocker to the offscreen Markdown print WebView with an isolated print `base_uri`, block `NEW_WINDOW_ACTION` unconditionally, restrict empty-`base_uri` fallback to `about:blank`, and add stale-view guards across print callbacks.
+
+## \[1.24.3\] – 2026-12-07
+
+### Fixed
+
+- S2: enforce strict Content-Security-Policy at the start of `<head>` in EML HTML preview and print, strip HTML comments in O(N) before CSP injection, harden attribute/CSS sanitization against HTML-entity and CSS-hex obfuscation and protocol-relative URLs, strip attacker CSP/refresh meta tags, and restrict `cid:` inline images to passive raster MIME types.
+
+## \[1.24.2\] – 2026-12-07
+
+### Fixed
+
+- S1: enforce strict Content-Security-Policy in Markdown HTML preview and print unconditionally (including default mode without Mermaid/MathJax), strip dangerous raw HTML tags (`<script>`, `<iframe>`, `<object>`, `<embed>`, `<style>`, `<base>`, `<link>`, `<meta>`) in O(N), and sanitize non-`<img>` subresource attributes.
 
 ## \[1.24.1\] – 2026-11-29
 
