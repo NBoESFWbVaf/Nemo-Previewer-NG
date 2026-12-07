@@ -1288,6 +1288,18 @@ def _md_font_family():
     return _MD_FONT_CACHE
 
 
+def _md_html_sanitize(body):
+    # S1: markdown-it runs with html=True for benign inline HTML
+    # (kbd, br, details); strip raw elements that could execute
+    # scripts, redirect, embed frames/plugins, or inject meta/link
+    # directives. Fenced/inline code is already HTML-escaped.
+    text = re.sub(r"(?is)<(script|iframe|object|embed)\b[^>]*>.*?</\1>",
+                  " ", body)
+    text = re.sub(r"(?is)<(script|iframe|object|embed|meta|base|link)"
+                  r"\b[^>]*/?>", " ", text)
+    return text
+
+
 def _md_html_shell(body, bg, fg, dark, size_px, extra_css="",
                    mermaid=False, mathjax=False):
     fgc = "%d,%d,%d" % (int(round(fg.red * 255)),
@@ -1308,17 +1320,20 @@ def _md_html_shell(body, bg, fg, dark, size_px, extra_css="",
     if extra_css:
         css += extra_css
     head = "<meta charset='utf-8'>"
+    # S1/F87: ALWAYS emit a strict CSP – subresource loads bypass the
+    # navigation policy (B27 lesson), so remote images/styles/frames
+    # must be blocked even in default mode (JS off). Only when
+    # Mermaid or MathJax is opted in may bundled previewer-res:
+    # scripts run.
     if mermaid or mathjax:
-        # F87: with JavaScript allowed, the CSP is the real gate -
-        # subresource loads never reach the navigation policy (B27
-        # lesson). Only the bundled vendor scripts may run, styles
-        # stay inline (theme CSS), images local or data: URIs -
-        # remote images are blocked in script mode (consistent
-        # with F84).
-        head += ("<meta http-equiv=\"Content-Security-Policy\" "
-                 "content=\"default-src 'none'; script-src "
-                 "previewer-res:; style-src 'unsafe-inline'; "
-                 "img-src file: data:; font-src data:\">")
+        csp = ("default-src 'none'; script-src previewer-res:; "
+               "style-src 'unsafe-inline'; img-src file: data:; "
+               "font-src data:")
+    else:
+        csp = ("default-src 'none'; style-src 'unsafe-inline'; "
+               "img-src file: data:; font-src data:")
+    head += ("<meta http-equiv=\"Content-Security-Policy\" "
+             "content=\"%s\">" % csp)
     if mermaid:
         head += ("<script src='previewer-res://mermaid.min.js'>"
                  "</script>")
@@ -1356,6 +1371,7 @@ def _markdown_html(text, base_dir=None, bg=None, fg=None, dark=False,
     _md_html_callouts(tokens)
     body = _MDIT_HTML.renderer.render(tokens, _MDIT_HTML.options,
                                       env)
+    body = _md_html_sanitize(body)
     body = _md_html_extras(body, base_dir)
     if mermaid:
         body = _md_mermaid_body(body)

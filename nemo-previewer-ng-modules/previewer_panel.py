@@ -2325,9 +2325,12 @@ def _st_mermaid_test(path):
     on = _markdown_html(text, bg=bg, fg=fg, dark=True, mermaid=True)
     ok = ('<pre><code class="language-mermaid">' in off
           and "previewer-res://" not in off
-          and "Content-Security-Policy" not in off
+          and "script-src previewer-res:" not in off
+          and "Content-Security-Policy" in off
+          and "default-src 'none'" in off
           and '<div class="mermaid">' in on
           and "previewer-res://mermaid.min.js" in on
+          and "script-src previewer-res:" in on
           and "Content-Security-Policy" in on)
     return ok, "on/off html"
 
