@@ -1340,15 +1340,120 @@ def _md_font_family():
     return _MD_FONT_CACHE
 
 
+_CSS_HEX_ESC_RE = re.compile(r"\\([0-9a-fA-F]{1,6})\s?")
+_CSS_URL_RE = re.compile(r"(?is)url\(\s*([^()]*)\)")
+
+
+def _strip_html_block_tags(text, block_tags, void_tags=()):
+    # S1/S2: linear O(N) single-pass stripper for dangerous HTML
+    # container elements (script/iframe/object/style) and void tags
+    # (embed/meta/base/link) – eliminates O(N^2) regex backtracking
+    # on unclosed tags and handles closing-tag whitespace (</script >).
+    all_tags = tuple(block_tags) + tuple(void_tags)
+    if not all_tags:
+        return text
+    block_set = frozenset(block_tags)
+    pat = re.compile(
+        r"(?is)<(/?)(" + "|".join(all_tags) + r")(?=[\s/>])[^<>]*>")
+    out = []
+    pos = 0
+    active = None
+    for m in pat.finditer(text):
+        is_close = bool(m.group(1))
+        name = m.group(2).lower()
+        if active is None:
+            out.append(text[pos:m.start()])
+            out.append(" ")
+            pos = m.end()
+            if (not is_close and name in block_set
+                    and not m.group(0).rstrip().endswith("/>")):
+                active = name
+        elif is_close and name == active:
+            active = None
+            pos = m.end()
+    if active is None:
+        out.append(text[pos:])
+    return "".join(out)
+
+
+def _css_decode(val):
+    # S1/S2: decode HTML entities and CSS backslash escapes (e.g.
+    # \68 ttps:// or &#100;ata:) and strip control chars/whitespace
+    # before checking CSS url() targets.
+    s = html.unescape(val)
+
+    def _hex(m):
+        try:
+            cp = int(m.group(1), 16)
+            return chr(cp) if 0 < cp <= 0x10FFFF else ""
+        except Exception:
+            return ""
+
+    s = _CSS_HEX_ESC_RE.sub(_hex, s)
+    s = re.sub(r"\\([^\r\n\f0-9a-fA-F])", r"\1", s)
+    return re.sub(r"[\x00-\x20]+", "", s).strip("\"'")
+
+
+def _css_clean_urls(css_text):
+    def _sub(m):
+        target = _css_decode(m.group(1)).lower()
+        if not target:
+            return "url()"
+        if target.startswith("data:"):
+            if (_EML_SAFE_DATA_IMG_RE.match(target)
+                    or target.startswith(("data:font/",
+                                          "data:application/font",
+                                          "data:application/x-font"))):
+                return m.group(0)
+            return "url()"
+        if _EML_BAD_URI_RE.search(target):
+            return "url()"
+        return m.group(0)
+
+    return _CSS_URL_RE.sub(_sub, css_text)
+
+
 def _md_html_sanitize(body):
     # S1: markdown-it runs with html=True for benign inline HTML
     # (kbd, br, details); strip raw elements that could execute
-    # scripts, redirect, embed frames/plugins, or inject meta/link
-    # directives. Fenced/inline code is already HTML-escaped.
-    text = re.sub(r"(?is)<(script|iframe|object|embed)\b[^>]*>.*?</\1>",
-                  " ", body)
-    text = re.sub(r"(?is)<(script|iframe|object|embed|meta|base|link)"
-                  r"\b[^>]*/?>", " ", text)
+    # scripts, redirect, embed frames/plugins, inject CSS/meta/link
+    # directives, or load file:// subresources outside base_dir.
+    # Runs in O(N) linear time; fenced/inline code is already escaped.
+    text = _strip_html_block_tags(
+        body,
+        ("script", "iframe", "object", "style"),
+        ("embed", "meta", "base", "link"),
+    )
+    text = re.sub(
+        r"(?is)<(?:script|iframe|object|style|embed|meta|base|link)"
+        r"(?=[\s/]|$)[^<>]*$",
+        " ", text)
+    text = _css_clean_urls(text)
+    # S1/S4: block file:// and unsafe schemes in non-<img> attributes
+    # (e.g. <source srcset/src>, <svg><image href>, <input src>)
+    # so only the base_dir-checked <img src> path can load local files.
+    text = re.sub(
+        r"(?is)\b(srcset|poster|background|xlink:href)\s*=\s*"
+        r"([\"'])([^\"']*)\2",
+        _eml_attr_clean, text)
+    text = re.sub(
+        r"(?is)\b(srcset|poster|background|xlink:href)\s*=\s*"
+        r"()([^\s\"'<>]+)",
+        _eml_attr_clean, text)
+
+    def _subres_tag(m):
+        tag = m.group(0)
+        tag = re.sub(
+            r"(?is)\b(src|href)\s*=\s*([\"'])([^\"']*)\2",
+            _eml_attr_clean, tag)
+        tag = re.sub(
+            r"(?is)\b(src|href)\s*=\s*()([^\s\"'<>]+)",
+            _eml_attr_clean, tag)
+        return tag
+
+    text = re.sub(
+        r"(?is)<(?:image|source|video|audio|use|feImage|input)\b[^<>]*>",
+        _subres_tag, text)
     return text
 
 
@@ -1631,16 +1736,18 @@ def _eml_attr_clean(match):
 
 
 def _eml_html_sanitize(raw_html, cidmap=None):
-    # 1) dead markup first: scripts, meta http-equiv (refresh, CSP),
-    # <base>, <link>, and subresource vectors iframe/object/embed
-    # (B27/S2: elements that could load remotely or override CSP go
-    # entirely).
-    text = re.sub(r"(?is)<(script|iframe|object|embed)\b[^>]*>.*?</\1>",
-                  " ", raw_html)
-    text = re.sub(r"(?is)<(script|iframe|object|embed)\b[^>]*/?>",
-                  " ", text)
-    text = re.sub(r"(?is)<meta[^>]+http-equiv\b[^>]*>", " ", text)
-    text = re.sub(r"(?is)<(base|link)\b[^>]*>", " ", text)
+    # 0) strip HTML comments first (O(N)) so commented tags like
+    # <!-- <head> --> cannot hijack CSP insertion in _eml_html_doc.
+    text = re.sub(r"<!--[\s\S]*?(?:-->|$)", " ", raw_html)
+    # 1) dead markup in O(N): scripts, iframe/object/embed,
+    # meta http-equiv (refresh, CSP), <base>, and <link> (B27/S2).
+    text = _strip_html_block_tags(
+        text, ("script", "iframe", "object"), ("embed", "base", "link"))
+    text = re.sub(
+        r"(?is)<(?:script|iframe|object|embed|base|link)"
+        r"(?=[\s/]|$)[^<>]*$",
+        " ", text)
+    text = re.sub(r"(?is)<meta\b[^<>]*http-equiv\b[^<>]*>", " ", text)
     # 2) inline images: cid: -> data: URIs (safe raster types only;
     # runs before the attribute filter so unsafe cid types never
     # pass through).
@@ -1659,17 +1766,12 @@ def _eml_html_sanitize(raw_html, cidmap=None):
         _eml_attr_clean, text)
     text = re.sub(
         r"(?is)\b(src|href|background|poster|srcset|action|formaction"
-        r"|xlink:href|data)\s*=\s*()([^\s\"'>]+)",
+        r"|xlink:href|data)\s*=\s*()([^\s\"'<>]+)",
         _eml_attr_clean, text)
-    # 4) remote CSS: url() with absolute, protocol-relative or active
-    # data: targets, plus @import statements as a whole (B27/S2).
-    text = re.sub(r"(?i)url\(\s*[\"']?\s*(https?:|file:|ftp:)"
-                  r"[^)\"']*[\"']?\s*\)", "url()", text)
-    text = re.sub(r"(?i)url\(\s*[\"']?\s*//[^)\"']*[\"']?\s*\)",
-                  "url()", text)
-    text = re.sub(r"(?i)url\(\s*[\"']?\s*data:(?:text/|image/svg)"
-                  r"[^)\"']*[\"']?\s*\)", "url()", text)
-    text = re.sub(r"(?is)@import[^;]*(;|$)", " ", text)
+    # 4) remote/obfuscated CSS: url() (decoding HTML entities and CSS
+    # backslash escapes) plus @import statements (B27/S2).
+    text = _css_clean_urls(text)
+    text = re.sub(r"(?is)@import[^;<>]*(?:;|$)", " ", text)
     return text
 
 
@@ -1685,24 +1787,27 @@ def _eml_html_doc(raw_html, extra_css=""):
     if extra_css:
         css += extra_css
     style = "<style>" + css + "</style>"
-    if re.search(r"(?i)<html[\s>]", raw_html):
-        out = raw_html
-        if re.search(r"(?i)<head\b[^>]*>", out):
-            out = re.sub(r"(?i)(<head\b[^>]*>)",
+    # S2: strip HTML comments defensively even if called directly so
+    # <!-- <head> --> or <!-- <html> --> can never trap the CSP meta.
+    out = re.sub(r"<!--[\s\S]*?(?:-->|$)", " ", raw_html)
+    if re.search(r"(?i)<html[\s>]", out):
+        if re.search(r"(?i)<head\b[^<>]*>", out):
+            out = re.sub(r"(?i)(<head\b[^<>]*>)",
                          lambda m: m.group(1) + _EML_CSP_META,
                          out, count=1)
             if re.search(r"(?i)</head\s*>", out):
-                return re.sub(r"(?i)</head\s*>", style + "</head>",
+                return re.sub(r"(?i)</head\s*>",
+                              lambda m: style + "</head>",
                               out, count=1)
             return out + style
         return re.sub(
-            r"(?i)(<html[^>]*>)",
+            r"(?i)(<html[^<>]*>)",
             lambda m: m.group(1) + "<head>" + _EML_CSP_META
             + style + "</head>",
             out, count=1)
     return ("<!DOCTYPE html><html><head><meta charset=\"utf-8\">"
             + _EML_CSP_META + style + "</head><body>"
-            + raw_html + "</body></html>")
+            + out + "</body></html>")
 
 
 # --- E-books: EPUB, FictionBook, MOBI (stdlib only) -------------------------
@@ -3743,6 +3848,7 @@ class TextRendererMixin:
         except Exception as e:
             dbg("text/_eml_print_html: settings suppressed: %s" % e)
         self._md_print_view = view
+        self._md_print_base_uri = None
         self._md_print_op = None
         view.connect("load-changed", self._md_print_loaded)
         view.connect("decide-policy", self._eml_webview_policy)
@@ -4192,6 +4298,8 @@ class TextRendererMixin:
         # MathJax (md-math containers).
         if event != WebKit2.LoadEvent.FINISHED:
             return
+        if view is not getattr(self, "_md_print_view", None):
+            return
         if getattr(self, "_md_print_mermaid", 0) > 0:
             self._md_print_ticks = 0
             GLib.timeout_add(200, self._md_print_wait_mermaid, view)
@@ -4208,6 +4316,8 @@ class TextRendererMixin:
         # div carries its SVG yet; bounded at ~4 s (27 x 150 ms),
         # on timeout the document prints as loaded (the fence
         # source is the graceful degradation, never a hang).
+        if view is not getattr(self, "_md_print_view", None):
+            return False
         self._md_print_ticks = getattr(self, "_md_print_ticks", 0) + 1
         try:
             view.run_javascript(
@@ -4223,6 +4333,8 @@ class TextRendererMixin:
     def _md_print_mermaid_done(self, view, result):
         # F88: the poll answer - print when every div has its SVG
         # or the bound is reached, whichever comes first.
+        if view is not getattr(self, "_md_print_view", None):
+            return False
         ready = False
         try:
             val = view.run_javascript_finish(result).get_js_value()
@@ -4252,6 +4364,8 @@ class TextRendererMixin:
         # yet; bounded at ~4 s (27 x 150 ms), on timeout the
         # document prints as loaded (the TeX source is the graceful
         # degradation, never a hang).
+        if view is not getattr(self, "_md_print_view", None):
+            return False
         self._md_print_ticks = getattr(self, "_md_print_ticks", 0) + 1
         try:
             view.run_javascript(
@@ -4268,6 +4382,8 @@ class TextRendererMixin:
         # F89: the MathJax poll answer - print when every md-math
         # container is rendered or the bound is reached, whichever
         # comes first.
+        if view is not getattr(self, "_md_print_view", None):
+            return False
         ready = False
         try:
             val = view.run_javascript_finish(result).get_js_value()
@@ -4287,13 +4403,15 @@ class TextRendererMixin:
     def _md_print_start(self, view):
         # F85/F88: the print operation itself - explicit page setup
         # (B19/B23/F87) and the dialog via idle (nested main loop).
+        if view is not getattr(self, "_md_print_view", None):
+            return False
         try:
             op = WebKit2.PrintOperation.new(view)
         except Exception as e:
             dbg("text/_md_print_loaded: operation failed: %s" % e)
             self._md_print_view = None
             self._md_print_base_uri = None
-            return
+            return False
         self._md_print_op = op
         op.connect("finished", self._md_print_finished)
         # B19: explicit paper size and orientation – a bare page

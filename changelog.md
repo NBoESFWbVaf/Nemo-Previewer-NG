@@ -16,6 +16,7 @@ All notable changes to the Nemo Previewer are documented in this file. Format: [
 - S1: enforce strict Content-Security-Policy in Markdown HTML preview and print unconditionally (including default mode without Mermaid/MathJax) and strip dangerous raw HTML tags (`<script>`, `<iframe>`, `<object>`, `<embed>`, `<base>`, `<link>`, `<meta http-equiv>`).
 - S2: enforce strict Content-Security-Policy at the start of `<head>` in EML HTML preview and print, harden attribute/CSS sanitization against HTML-entity obfuscation and protocol-relative URLs, strip attacker CSP/refresh meta tags, and restrict `cid:` inline images to passive raster MIME types.
 - S3: connect `decide-policy` navigation blocker to the offscreen Markdown print WebView with an isolated print `base_uri`, block `NEW_WINDOW_ACTION` unconditionally, and restrict empty-`base_uri` fallback to `about:blank`.
+- S4: enforce `realpath`/`commonpath` containment and full HTML escaping for Markdown embeds, wikilinks and local `<img>` paths, and harden EML attachment filenames and extraction (`lexists` + `O_CREAT | O_EXCL | O_NOFOLLOW`).
 
 ### Removed
 

@@ -2419,7 +2419,7 @@ def _st_eml_html_fixture(path):
     # attacker CSP meta, and active SVG cid parts), plus one safe
     # raster cid: image that must SURVIVE as a data: URI.
     html = (
-        "<html><head><meta http-equiv=\"refresh\" "
+        "<!-- <head> --><html><head><meta http-equiv=\"refresh\" "
         "content=\"0;url=https://evil/\">"
         "<meta http-equiv=\"Content-Security-Policy\" "
         "content=\"default-src *\">"
@@ -2427,7 +2427,8 @@ def _st_eml_html_fixture(path):
         "<link rel=\"stylesheet\" href=\"https://evil/ext.css\">"
         "<style>@import url(https://evil/x.css);"
         "body{background:url(//evil/y.png)}</style></head><body>"
-        "<script>alert(1)</script>"
+        "<script>alert(1)</script >"
+        "<div style=\"background:url(&#100;ata:image/svg+xml;base64,PHN2Zy8+)\">x</div>"
         "<img src=\"https://tracker/px\">"
         "<img src=\"//evil/proto-rel.png\">"
         "<img src=\"&#104;ttps://evil/entity.png\">"
@@ -2467,6 +2468,8 @@ def _st_eml_html_test(path):
     bad = []
     if "default-src 'none'; img-src data:" not in doc:
         bad.append("strict CSP missing")
+    if "<!--" in doc:
+        bad.append("html comment survived")
     if "default-src *" in doc:
         bad.append("attacker CSP survived")
     if "https://" in doc or "&#104;ttps" in doc:
@@ -2477,7 +2480,7 @@ def _st_eml_html_test(path):
         bad.append("file survived")
     if "@import" in doc.lower():
         bad.append("@import survived")
-    if "<script" in doc:
+    if "<script" in doc or "alert(1)" in doc:
         bad.append("script survived")
     if "<iframe" in doc or "<object" in doc:
         bad.append("iframe/object survived")
@@ -2486,7 +2489,7 @@ def _st_eml_html_test(path):
     if "<base" in doc or "<link" in doc:
         bad.append("base/link survived")
     if "image/svg+xml" in doc.lower():
-        bad.append("svg cid survived")
+        bad.append("svg cid/css survived")
     if "srcset=\"\"" not in doc:
         bad.append("srcset not emptied")
     if "xlink:href=\"\"" not in doc:
