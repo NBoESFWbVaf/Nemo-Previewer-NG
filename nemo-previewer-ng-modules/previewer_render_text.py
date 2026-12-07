@@ -1462,6 +1462,22 @@ def _html_to_text(text):
 # data: URIs resolved from the cid: map.
 
 _EML_CID_TOTAL_CAP = 24 * 1024 * 1024   # R4: cap for all inline parts together
+# S2: only passive raster formats may be embedded from cid: parts
+# (blocks active formats such as image/svg+xml or text/html).
+_EML_SAFE_IMG_MIMES = frozenset((
+    "image/png", "image/jpeg", "image/jpg", "image/gif",
+    "image/webp", "image/bmp", "image/x-icon",
+))
+_EML_SAFE_DATA_IMG_RE = re.compile(
+    r"^data:image/(?:png|jpeg|jpg|gif|webp|bmp|x-icon)\b", re.IGNORECASE)
+_EML_BAD_URI_RE = re.compile(
+    r"(?:https?:|file:|ftp:|javascript:|(?<![a-z0-9+.-])//|data:)",
+    re.IGNORECASE)
+_EML_CSP_META = (
+    "<meta http-equiv=\"Content-Security-Policy\" "
+    "content=\"default-src 'none'; img-src data:; "
+    "style-src 'unsafe-inline'; font-src data:\">"
+)
 
 
 def _eml_cid_map(msg):
@@ -1500,14 +1516,19 @@ def _eml_cid_sub(match, cidmap):
     quote = match.group(2)
     cid = match.group(3)
     entry = cidmap.get(cid.strip().lower())
+    placeholder = (
+        attr + "=" + quote + "data:image/gif;base64,"
+        "R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7"
+        + quote)
     if entry is None:
         # Unknown inline part: a transparent placeholder instead of
         # a broken-image icon.
-        return (attr + "=" + quote + "data:image/gif;base64,"
-                "R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7"
-                + quote)
+        return placeholder
     mime, payload = entry
-    return (attr + "=" + quote + "data:" + mime + ";base64,"
+    if (mime or "").strip().lower() not in _EML_SAFE_IMG_MIMES:
+        dbg("text/_eml_cid_sub: blocked unsafe cid mime: %s" % mime)
+        return placeholder
+    return (attr + "=" + quote + "data:" + mime.strip().lower() + ";base64,"
             + base64.b64encode(payload).decode("ascii") + quote)
 
 
@@ -1539,60 +1560,72 @@ def _eml_html_body(msg):
     return text
 
 
-def _eml_html_sanitize(html, cidmap=None):
-    # 1) dead markup first: scripts, meta refresh, <base>, and the
-    # subresource vectors iframe/object/embed (B27: a
-    # data:text/html iframe or an <object data> would load remotely
-    # BENEATH the attribute filter – the elements go entirely).
-    text = re.sub(r"(?is)<(script)\b[^>]*>.*?</\1>", " ", html)
-    text = re.sub(r"(?is)<(iframe|object|embed)\b[^>]*>.*?</\1>",
+def _eml_attr_clean(match):
+    # S2: decode HTML entities and strip control characters before
+    # inspecting URI schemes so encodings like &#104;ttps:// or
+    # protocol-relative //host cannot slip past regex filters.
+    attr = match.group(1)
+    quote = match.group(2) or '"'
+    val = match.group(3)
+    decoded = re.sub(r"[\x00-\x20]+", "", html.unescape(val))
+    low = decoded.lower()
+    if low.startswith("data:"):
+        if _EML_SAFE_DATA_IMG_RE.match(low):
+            return match.group(0)
+        return "%s=%s%s" % (attr, quote, quote)
+    if _EML_BAD_URI_RE.search(low):
+        return "%s=%s%s" % (attr, quote, quote)
+    return match.group(0)
+
+
+def _eml_html_sanitize(raw_html, cidmap=None):
+    # 1) dead markup first: scripts, meta http-equiv (refresh, CSP),
+    # <base>, <link>, and subresource vectors iframe/object/embed
+    # (B27/S2: elements that could load remotely or override CSP go
+    # entirely).
+    text = re.sub(r"(?is)<(script|iframe|object|embed)\b[^>]*>.*?</\1>",
+                  " ", raw_html)
+    text = re.sub(r"(?is)<(script|iframe|object|embed)\b[^>]*/?>",
                   " ", text)
-    text = re.sub(r"(?is)<(iframe|object|embed)\b[^>]*/?>", " ", text)
-    text = re.sub(r"(?is)<meta[^>]+http-equiv\s*=\s*[\"']?refresh"
-                  r"[^>]*>", " ", text)
-    text = re.sub(r"(?is)<base\b[^>]*>", " ", text)
-    # 2) inline images: cid: -> data: URIs (before the remote pass,
-    # both go over the same attribute pattern; xlink:href covers
-    # SVG <use>/<image>, data covers <object> leftovers).
+    text = re.sub(r"(?is)<meta[^>]+http-equiv\b[^>]*>", " ", text)
+    text = re.sub(r"(?is)<(base|link)\b[^>]*>", " ", text)
+    # 2) inline images: cid: -> data: URIs (safe raster types only;
+    # runs before the attribute filter so unsafe cid types never
+    # pass through).
     if cidmap:
         text = re.sub(
             r"(?is)\b(src|href|background|poster|srcset|xlink:href|data)"
             r"\s*=\s*([\"'])cid:([^\"']+)\2",
             lambda m: _eml_cid_sub(m, cidmap), text)
-    # 3) remote AND local references in attributes (quoted): http(s)
-    # plus file/ftp – mail HTML never touches the local disk – and
-    # data: EXCEPT data:image/ (embedded images are legitimate).
-    # srcset carries SEVERAL candidates – one blocked scheme
-    # anywhere empties the whole attribute (B27).
+    # 3) remote, local, protocol-relative, entity-encoded and unsafe
+    # data: references in HTML attributes (quoted and unquoted).
+    # srcset carries SEVERAL candidates – one blocked scheme anywhere
+    # empties the whole attribute (B27/S2).
     text = re.sub(
         r"(?is)\b(src|href|background|poster|srcset|action|formaction"
-        r"|xlink:href|data)\s*=\s*([\"'])[^\"']*"
-        r"(https?:|file:|ftp:|data:(?!image/))[^\"']*\2",
-        r"\1=\2\2", text)
+        r"|xlink:href|data)\s*=\s*([\"'])([^\"']*)\2",
+        _eml_attr_clean, text)
     text = re.sub(
         r"(?is)\b(src|href|background|poster|srcset|action|formaction"
-        r"|xlink:href|data)\s*=\s*(https?:|file:|ftp:|data:(?!image/))"
-        r"[^\s>]+", r'\1=""', text)
-    # 4) remote CSS: url() with absolute or protocol-relative
-    # targets plus data:text/ payloads (a data:text/css stylesheet
-    # could smuggle an @import past the attribute filter as base64),
-    # and @import statements as a whole (B27).
+        r"|xlink:href|data)\s*=\s*()([^\s\"'>]+)",
+        _eml_attr_clean, text)
+    # 4) remote CSS: url() with absolute, protocol-relative or active
+    # data: targets, plus @import statements as a whole (B27/S2).
     text = re.sub(r"(?i)url\(\s*[\"']?\s*(https?:|file:|ftp:)"
                   r"[^)\"']*[\"']?\s*\)", "url()", text)
     text = re.sub(r"(?i)url\(\s*[\"']?\s*//[^)\"']*[\"']?\s*\)",
                   "url()", text)
-    text = re.sub(r"(?i)url\(\s*[\"']?\s*data:text/"
+    text = re.sub(r"(?i)url\(\s*[\"']?\s*data:(?:text/|image/svg)"
                   r"[^)\"']*[\"']?\s*\)", "url()", text)
     text = re.sub(r"(?is)@import[^;]*(;|$)", " ", text)
     return text
 
 
-def _eml_html_doc(html, extra_css=""):
-    # F86: the mail HTML renders AS THE MAIL built it – on white
-    # ground (mails are designed for a light background), with the
-    # sanitized body embedded in a minimal shell. A full-document
-    # mail keeps its own <html>/<head>; the shell CSS is injected
-    # before </head> in that case.
+def _eml_html_doc(raw_html, extra_css=""):
+    # F86/S2: the mail HTML renders AS THE MAIL built it – on white
+    # ground, wrapped with a strict CSP at the very start of <head>
+    # so WebKit blocks any network or local-file subresource even if
+    # obfuscated markup bypassed the sanitizer.
     css = ("body{background:#ffffff;color:#000000;}"
            "img,table{max-width:100%;height:auto;}"
            "p,li,td,th,dd,dt{overflow-wrap:anywhere;}"
@@ -1600,14 +1633,24 @@ def _eml_html_doc(html, extra_css=""):
     if extra_css:
         css += extra_css
     style = "<style>" + css + "</style>"
-    if re.search(r"(?i)<html[\s>]", html):
-        if re.search(r"(?i)</head\s*>", html):
-            return re.sub(r"(?i)</head\s*>", style + "</head>",
-                          html, count=1)
-        return re.sub(r"(?i)(<html[^>]*>)",
-                      lambda m: m.group(1) + style, html, count=1)
+    if re.search(r"(?i)<html[\s>]", raw_html):
+        out = raw_html
+        if re.search(r"(?i)<head\b[^>]*>", out):
+            out = re.sub(r"(?i)(<head\b[^>]*>)",
+                         lambda m: m.group(1) + _EML_CSP_META,
+                         out, count=1)
+            if re.search(r"(?i)</head\s*>", out):
+                return re.sub(r"(?i)</head\s*>", style + "</head>",
+                              out, count=1)
+            return out + style
+        return re.sub(
+            r"(?i)(<html[^>]*>)",
+            lambda m: m.group(1) + "<head>" + _EML_CSP_META
+            + style + "</head>",
+            out, count=1)
     return ("<!DOCTYPE html><html><head><meta charset=\"utf-8\">"
-            + style + "</head><body>" + html + "</body></html>")
+            + _EML_CSP_META + style + "</head><body>"
+            + raw_html + "</body></html>")
 
 
 # --- E-books: EPUB, FictionBook, MOBI (stdlib only) -------------------------
@@ -3404,19 +3447,27 @@ class TextRendererMixin:
                     WebKit2.PolicyDecisionType.NAVIGATION_ACTION,
                     WebKit2.PolicyDecisionType.NEW_WINDOW_ACTION):
                 uri = None
-                gesture = False
                 try:
                     act = decision.get_navigation_action()
                     uri = act.get_request().get_uri()
-                    gesture = act.is_user_gesture()
                 except Exception as e:
                     dbg("text/_md_webview_policy: action "
                         "suppressed: %s" % e)
-                base = getattr(self, "_md_base_uri", None) or ""
-                own = (bool(base) and uri is not None
-                       and uri.split("#", 1)[0].rstrip("/")
-                       == base.rstrip("/"))
-                if own or (not base and not gesture):
+                # S3: preview and print webviews track their own
+                # base_uri independently; NEW_WINDOW_ACTION is never
+                # permitted, and an empty base_uri only allows the
+                # initial about:blank document load.
+                if view is getattr(self, "_md_print_view", None):
+                    base = getattr(self, "_md_print_base_uri", None) or ""
+                else:
+                    base = getattr(self, "_md_base_uri", None) or ""
+                is_nav = (decision_type
+                          == WebKit2.PolicyDecisionType.NAVIGATION_ACTION)
+                uri_no_frag = (uri or "").split("#", 1)[0]
+                own = (is_nav and bool(base) and uri is not None
+                       and uri_no_frag.rstrip("/") == base.rstrip("/"))
+                blank = (is_nav and not base and uri_no_frag == "about:blank")
+                if own or blank:
                     try:
                         decision.use()
                     except Exception as e:
@@ -4033,15 +4084,19 @@ class TextRendererMixin:
             view.get_settings().set_property("enable-plugins", False)
         except Exception as e:
             dbg("text/_md_print_html: settings suppressed: %s" % e)
-        self._md_print_view = view
-        self._md_print_op = None
-        view.connect("load-changed", self._md_print_loaded)
         base_uri = None
         try:
             base_uri = GLib.filename_to_uri(
                 os.path.dirname(path) or ".") + "/"
         except Exception:
             base_uri = None
+        self._md_print_view = view
+        self._md_print_base_uri = base_uri
+        self._md_print_op = None
+        # S3: enforce the same navigation blocker on the offscreen
+        # print webview as on the preview webview.
+        view.connect("decide-policy", self._md_webview_policy)
+        view.connect("load-changed", self._md_print_loaded)
         view.load_html(doc, base_uri)
         dbg("text/_md_print_html: %d bytes html%s%s"
             % (len(doc),
@@ -4162,6 +4217,7 @@ class TextRendererMixin:
         except Exception as e:
             dbg("text/_md_print_loaded: operation failed: %s" % e)
             self._md_print_view = None
+            self._md_print_base_uri = None
             return
         self._md_print_op = op
         op.connect("finished", self._md_print_finished)
@@ -4218,6 +4274,7 @@ class TextRendererMixin:
             dbg("text/_md_print_run: failed: %s" % e)
         if not ok:
             self._md_print_view = None
+            self._md_print_base_uri = None
             self._md_print_op = None
         return False
 
@@ -4226,6 +4283,7 @@ class TextRendererMixin:
         # F85: the print job ended (or failed) – drop the
         # references so the offscreen webview can be collected.
         self._md_print_view = None
+        self._md_print_base_uri = None
         self._md_print_op = None
 
     # → REF TXT-DOC-70

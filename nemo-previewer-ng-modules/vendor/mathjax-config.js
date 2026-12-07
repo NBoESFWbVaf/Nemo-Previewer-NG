@@ -1,5 +1,5 @@
 // mathjax-config.js - F89: MathJax 3 configuration for the Nemo
-// Previewer Markdown preview and print. Loaded BEFORE
+// Previewer NG Markdown preview and print. Loaded BEFORE
 // mathjax-tex-svg.js via the private previewer-res: scheme; the
 // CSP (script-src previewer-res:) blocks inline scripts, so the
 // configuration ships as its own whitelisted vendor file. The

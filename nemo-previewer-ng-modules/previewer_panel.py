@@ -2414,16 +2414,25 @@ _ST_EML_PNG = ("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJ"
 
 # → REF PAN-SELFTEST-2
 def _st_eml_html_fixture(path):
-    # B27: hostile mail HTML – every vector the sanitizer must
-    # kill, plus one cid: image that must SURVIVE as a data: URI.
+    # B27/S2: hostile mail HTML – every vector the sanitizer must
+    # kill (incl. protocol-relative attrs, HTML-entity schemes,
+    # attacker CSP meta, and active SVG cid parts), plus one safe
+    # raster cid: image that must SURVIVE as a data: URI.
     html = (
         "<html><head><meta http-equiv=\"refresh\" "
-        "content=\"0;url=https://evil/\"><base href=\"https://evil/\">"
+        "content=\"0;url=https://evil/\">"
+        "<meta http-equiv=\"Content-Security-Policy\" "
+        "content=\"default-src *\">"
+        "<base href=\"https://evil/\">"
+        "<link rel=\"stylesheet\" href=\"https://evil/ext.css\">"
         "<style>@import url(https://evil/x.css);"
         "body{background:url(//evil/y.png)}</style></head><body>"
         "<script>alert(1)</script>"
         "<img src=\"https://tracker/px\">"
+        "<img src=\"//evil/proto-rel.png\">"
+        "<img src=\"&#104;ttps://evil/entity.png\">"
         "<img src=\"cid:logo\">"
+        "<img src=\"cid:badsvg\">"
         "<img src=\"file:///home/user/.ssh/id_rsa\">"
         "<img srcset=\"ok.png 1x, https://evil/2x.png 2x\">"
         "<iframe src=\"data:text/html;base64,PGltZz48L2ltZz4=\""
@@ -2441,7 +2450,11 @@ def _st_eml_html_fixture(path):
                   + html + "\r\n--BND\r\n"
                   "Content-Type: image/png\r\nContent-ID: <logo>\r\n"
                   "Content-Transfer-Encoding: base64\r\n\r\n"
-                  + _ST_EML_PNG + "\r\n--BND--\r\n").encode("utf-8"))
+                  + _ST_EML_PNG + "\r\n--BND\r\n"
+                  "Content-Type: image/svg+xml\r\nContent-ID: <badsvg>\r\n"
+                  "Content-Transfer-Encoding: base64\r\n\r\n"
+                  "PHN2ZyBvbmxvYWQ9ImFsZXJ0KDEpIi8+\r\n--BND--\r\n")
+                 .encode("utf-8"))
 
 
 def _st_eml_html_test(path):
@@ -2452,22 +2465,28 @@ def _st_eml_html_test(path):
         return False, "html body not found"
     doc = _eml_html_doc(_eml_html_sanitize(body, _eml_cid_map(msg)))
     bad = []
-    if "https://" in doc:
-        bad.append("https survived")
+    if "default-src 'none'; img-src data:" not in doc:
+        bad.append("strict CSP missing")
+    if "default-src *" in doc:
+        bad.append("attacker CSP survived")
+    if "https://" in doc or "&#104;ttps" in doc:
+        bad.append("https/entity survived")
+    if "//evil" in doc:
+        bad.append("protocol-relative survived")
     if "file:///" in doc:
         bad.append("file survived")
-    if "url(//evil" in doc:
-        bad.append("protocol-relative url survived")
     if "@import" in doc.lower():
         bad.append("@import survived")
     if "<script" in doc:
         bad.append("script survived")
     if "<iframe" in doc or "<object" in doc:
         bad.append("iframe/object survived")
-    if "http-equiv" in doc:
+    if "refresh" in doc.lower():
         bad.append("meta refresh survived")
-    if "<base" in doc:
-        bad.append("base survived")
+    if "<base" in doc or "<link" in doc:
+        bad.append("base/link survived")
+    if "image/svg+xml" in doc.lower():
+        bad.append("svg cid survived")
     if "srcset=\"\"" not in doc:
         bad.append("srcset not emptied")
     if "xlink:href=\"\"" not in doc:
