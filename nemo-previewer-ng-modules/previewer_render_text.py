@@ -2035,7 +2035,7 @@ def _fb2_data(path):
     # R10: FB2 ships without DTD – entity guard before parsing.
     if _xml_dtd_rejected(raw, "FB2 " + path):
         raise ValueError("DOCTYPE in the FB2 file (R10 entity guard)")
-    root = ElementTree.fromstring(raw).getroot()
+    root = ElementTree.fromstring(raw)
     title, author, lang, cover_ref, series, seq_index = _fb2_metadata(root)
     cover = _fb2_cover(root, cover_ref)
     return (_meta_rows(((_("Book title"), title), (_("Author"), author),

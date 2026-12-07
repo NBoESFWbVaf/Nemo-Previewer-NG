@@ -13,6 +13,7 @@ import math
 import os
 import sys
 import time
+import xml.parsers.expat as _expat
 
 
 import gi
@@ -388,15 +389,73 @@ def _zf_read_capped(zf, name, cap):
         return zh.read(cap)
 
 
+class _XmlDtdFound(Exception):
+    pass
+
+
+class _XmlPrologDone(Exception):
+    pass
+
+
 # → REF UT-DOC-9
 def _xml_dtd_rejected(data, source):
-    head = data[:65536]
-    if isinstance(head, bytes):
-        head = head.decode("utf-8", "replace")
-    low = head.lower()
-    if "<!doctype" in low or "<!entity" in low:
-        dbg("util/_xml_dtd_rejected: %s: DTD rejected (R10)" % source)
+    # S6: scan the XML prolog with Expat (same C parser as ElementTree)
+    # instead of a 64 KB UTF-8 substring check – catches UTF-16/Latin-1
+    # encodings, comments/PIs longer than 64 KB, parameter entities and
+    # external DTDs, and stops as soon as the root element opens.
+    if not data:
+        return False
+    if isinstance(data, str):
+        buf = data.encode("utf-8", "replace")
+        encoding = "utf-8"
+    elif isinstance(data, (bytes, bytearray, memoryview)):
+        buf = memoryview(data)
+        encoding = None
+    else:
         return True
+    parser = _expat.ParserCreate(encoding, "}")
+    try:
+        parser.SetParamEntityParsing(
+            _expat.XML_PARAM_ENTITY_PARSING_NEVER)
+    except Exception:
+        pass
+    try:
+        parser.UseForeignDTD(False)
+    except Exception:
+        pass
+
+    def _reject(*_a):
+        raise _XmlDtdFound()
+
+    def _done(*_a):
+        raise _XmlPrologDone()
+
+    parser.StartDoctypeDeclHandler = _reject
+    parser.EntityDeclHandler = _reject
+    parser.UnparsedEntityDeclHandler = _reject
+    parser.NotationDeclHandler = _reject
+    parser.ExternalEntityRefHandler = _reject
+    parser.AttlistDeclHandler = _reject
+    parser.ElementDeclHandler = _reject
+    parser.StartElementHandler = _done
+
+    chunk = 65536
+    total = len(buf)
+    pos = 0
+    try:
+        while pos < total:
+            end = min(pos + chunk, total)
+            parser.Parse(buf[pos:end], end >= total)
+            pos = end
+    except _XmlDtdFound:
+        dbg("util/_xml_dtd_rejected: %s: DTD rejected (R10/S6)" % source)
+        return True
+    except _XmlPrologDone:
+        return False
+    except _expat.ExpatError:
+        # Malformed XML will fail in ElementTree.fromstring() with the
+        # exact same Expat parser – no DTD/entity can be expanded.
+        return False
     return False
 
 # ------------------------------ Widget helpers ------------------------------
