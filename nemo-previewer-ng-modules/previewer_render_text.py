@@ -1187,7 +1187,9 @@ def _md_html_extras(markup, base_dir=None):
         seg = re.sub(r"!\[\[([^\]|]+)\]\]", _embed, seg)
         seg = re.sub(r"\[\[([^\]|]+)(?:\|([^\]]+))?\]\]",
                      _md_html_wikilink, seg)
-        seg = re.sub(r"(?is)<img\b[^>]*>", _local_img_tag, seg)
+        seg = re.sub(
+            r"(?is)<img(?=\s)[^<>\"']*(?:(?:\"[^\"<]*\"|'[^'<]*')[^<>\"']*)*>",
+            _local_img_tag, seg)
         seg = re.sub(r"==([^=\n]+)==", r"<mark>\1</mark>", seg)
         seg = re.sub(r"%%[\s\S]*?%%", "", seg)
         seg = re.sub(r"(?<!~)~([^~\n]+)~(?!~)", r"<sub>\1</sub>", seg)
@@ -2124,18 +2126,25 @@ _PKG_ICON_SCAN_CAP = 8 * 1024 * 1024    # F60: decompression budget icon hunt
                                         # for the payload; 8 MB suffice for
                                         # the best-effort icon
 _PKG_ICON_BYTES = 2 * 1024 * 1024       # F60: max bytes of one icon member
+_PKG_DECOMP_CAP = 64 * 1024 * 1024      # S5: total decompressed tar scan cap
+_PKG_CTRL_DECOMP_CAP = 8 * 1024 * 1024  # S5: decompressed cap for control.tar
+_PKG_TAR_MEMBER_CAP = 5000              # S5: max tar members scanned
+_PKG_AR_MEMBER_CAP = 64                 # S5: max ar members in a .deb
 
 
 # → REF TXT-DOC-26
 class _WindowReader:
 
-    def __init__(self, fh, offset, budget):
+    def __init__(self, fh, offset, budget, eof_on_end=False):
         self._fh = fh
         self._left = budget
+        self._eof_on_end = eof_on_end
         fh.seek(offset)
 
     def read(self, size=-1):
         if self._left <= 0:
+            if self._eof_on_end:
+                return b""
             raise EOFError("F60: icon budget exhausted")
         if size < 0 or size > self._left:
             size = self._left
@@ -2145,6 +2154,61 @@ class _WindowReader:
 
     def readable(self):
         return True
+
+
+class _BoundedReader:
+    # S5: caps DECOMPRESSED bytes read from a gzip/xz/raw stream so
+    # tar bombs (including giant PAX/GNU extended headers read before
+    # tarfile yields a member) cannot allocate unbounded memory.
+
+    def __init__(self, stream, budget):
+        self._stream = stream
+        self._left = budget
+
+    def read(self, size=-1):
+        if size is None or size < 0:
+            size = self._left + 1
+        if size > self._left:
+            raise EOFError("S5: decompression budget exhausted")
+        data = self._stream.read(size)
+        self._left -= len(data)
+        return data
+
+    def close(self):
+        try:
+            self._stream.close()
+        except Exception:
+            pass
+
+
+def _tar_open_capped(raw_stream, magic, decomp_cap):
+    # S5: wrap compressed streams (gz/xz) with a decompressed byte
+    # budget BEFORE tarfile parses any headers (blocks PAX/tar bombs).
+    if magic[:2] == b"\x1f\x8b":
+        import gzip
+        decomp = gzip.GzipFile(fileobj=raw_stream, mode="rb")
+    elif magic[:6] == b"\xfd7zXZ\x00":
+        import lzma
+        decomp = lzma.LZMAFile(raw_stream, mode="rb")
+    elif magic[:4] == b"\x28\xb5\x2f\xfd":
+        return None, None
+    else:
+        decomp = raw_stream
+    bounded = _BoundedReader(decomp, decomp_cap)
+    try:
+        return tarfile.open(fileobj=bounded, mode="r|"), bounded
+    except Exception:
+        bounded.close()
+        raise
+
+
+def _tar_strip_prefix(name):
+    # Strip leading "./" path prefixes without eating dotfiles like
+    # ".PKGINFO" (str.lstrip("./") stripped the dot from .PKGINFO).
+    s = name or ""
+    while s.startswith("./"):
+        s = s[2:]
+    return s.lstrip("/")
 
 
 # → REF TXT-DOC-27
@@ -2158,10 +2222,30 @@ def _tar_sniff_mode(data, stream=False):
     return "r|" if stream else "r:"
 
 
+def _tar_read_member_capped(tf, member, limit):
+    # S5: only extract regular files within limit bytes; prevents
+    # NoneType crashes on symlinks/dirs and OOM on tar bombs.
+    if not member.isfile() or member.size < 0 or member.size > limit:
+        return None
+    ef = tf.extractfile(member)
+    if ef is None:
+        return None
+    try:
+        raw = ef.read(limit + 1)
+    finally:
+        try:
+            ef.close()
+        except Exception:
+            pass
+    if len(raw) > limit:
+        return None
+    return raw
+
+
 # → REF TXT-DOC-28
 def _pkg_icon_score(name, size):
     low = name.lower()
-    if size > _PKG_ICON_BYTES or not low.endswith(
+    if size < 0 or size > _PKG_ICON_BYTES or not low.endswith(
             (".png", ".jpg", ".jpeg")):
         return None
     if "/icons/" not in low and "/pixmaps/" not in low:
@@ -2220,22 +2304,47 @@ def _deb_rows(fields):
 # → REF TXT-DOC-32
 def _deb_icon(path, member):
     offset, size, name = member
+    if size <= 0:
+        return None
+    budget = min(size, _PKG_ICON_SCAN_CAP)
     with open(path, "rb") as fh:
         fh.seek(offset)
-        mode = _tar_sniff_mode(fh.read(6), stream=True)
-        if mode is None:
+        magic = fh.read(min(6, budget))
+        tf, bounded = _tar_open_capped(
+            _WindowReader(fh, offset, budget,
+                          eof_on_end=(size <= _PKG_ICON_SCAN_CAP)),
+            magic, _PKG_DECOMP_CAP)
+        if tf is None:
             return None
-        tf = tarfile.open(fileobj=_WindowReader(fh, offset,
-                                                _PKG_ICON_SCAN_CAP),
-                          mode=mode)
         best = None
-        for m in tf:
-            score = _pkg_icon_score((m.name or "").lstrip("./"), m.size)
-            if score is None or (best is not None and score >= best[0]):
-                continue
-            best = (score, tf.extractfile(m).read())
-            if best[0] <= -3:
-                break
+        scanned = 0
+        count = 0
+        try:
+            for m in tf:
+                count += 1
+                if count > _PKG_TAR_MEMBER_CAP:
+                    break
+                if m.size < 0 or m.size > _PKG_DECOMP_CAP - scanned:
+                    break
+                scanned += m.size
+                if not m.isfile():
+                    continue
+                score = _pkg_icon_score(
+                    _tar_strip_prefix(m.name), m.size)
+                if score is None or (best is not None and score >= best[0]):
+                    continue
+                raw = _tar_read_member_capped(tf, m, _PKG_ICON_BYTES)
+                if raw is None:
+                    continue
+                best = (score, raw)
+                if best[0] <= -3:
+                    break
+        finally:
+            try:
+                tf.close()
+            except Exception:
+                pass
+            bounded.close()
         return best[1] if best else None
 
 
@@ -2246,10 +2355,12 @@ def _deb_data(path):
     with open(path, "rb") as fh:
         if fh.read(8) != b"!<arch>\n":
             raise ValueError("not a Debian package (ar magic missing)")
-        while True:
+        ar_count = 0
+        while ar_count < _PKG_AR_MEMBER_CAP:
             head = fh.read(60)
             if len(head) < 60:
                 break
+            ar_count += 1
             # 0.45.1: IEEE ar names often end with a slash
             # ('control.tar.gz/') – rstrip("/") or no member
             # dispatch matches (compression: sniffing, not name).
@@ -2259,19 +2370,46 @@ def _deb_data(path):
                 size = int(head[48:58].decode("ascii", "replace").strip())
             except ValueError:
                 raise ValueError("ar member header unreadable")
+            if size < 0:
+                raise ValueError("ar member size negative")
             body = fh.tell()
             if name.startswith("control.tar"):
                 raw = fh.read(min(size, _PKG_CONTROL_CAP))
-                mode = _tar_sniff_mode(raw)
-                if mode is None:
-                    raise ValueError("control.tar.zst – zstd is not a "
-                                     "stdlib capability")
-                tf = tarfile.open(fileobj=io.BytesIO(raw), mode=mode)
-                for m in tf:
-                    if (m.name or "").lstrip("./") == "control":
-                        control = tf.extractfile(m).read()
-                        break
-                tf.close()
+                tf = bounded = None
+                try:
+                    tf, bounded = _tar_open_capped(
+                        io.BytesIO(raw), raw[:6], _PKG_CTRL_DECOMP_CAP)
+                    if tf is None:
+                        raise ValueError("control.tar.zst – zstd is not a "
+                                         "stdlib capability")
+                    scanned = 0
+                    count = 0
+                    for m in tf:
+                        count += 1
+                        if count > _PKG_TAR_MEMBER_CAP:
+                            break
+                        if (m.size < 0
+                                or m.size > _PKG_CTRL_DECOMP_CAP - scanned):
+                            break
+                        scanned += m.size
+                        if (m.isfile()
+                                and _tar_strip_prefix(m.name) == "control"):
+                            control = _tar_read_member_capped(
+                                tf, m, _PKG_CONTROL_CAP)
+                            if control is None:
+                                raise ValueError(
+                                    "control member exceeds size cap")
+                            break
+                except EOFError:
+                    raise ValueError("control archive exceeds size cap")
+                finally:
+                    if tf is not None:
+                        try:
+                            tf.close()
+                        except Exception:
+                            pass
+                    if bounded is not None:
+                        bounded.close()
             elif name.startswith("data.tar"):
                 data_member = (body, size, name)
             fh.seek(body + size + size % 2)
@@ -2414,25 +2552,57 @@ def _pkg_data(path):
     multi = {}
     best = None
     with open(path, "rb") as fh:
-        tf = tarfile.open(fileobj=_WindowReader(fh, 0,
-                                                _PKG_ICON_SCAN_CAP),
-                          mode="r|xz")
+        magic = fh.read(6)
+        tf = bounded = None
+        scanned = 0
+        count = 0
         try:
+            tf, bounded = _tar_open_capped(
+                _WindowReader(fh, 0, _PKG_ICON_SCAN_CAP),
+                magic, _PKG_DECOMP_CAP)
+            if tf is None:
+                raise ValueError(
+                    "pkg.tar.zst – zstd is not a stdlib capability")
             for m in tf:
-                name = (m.name or "").lstrip("./")
+                count += 1
+                if count > _PKG_TAR_MEMBER_CAP:
+                    break
+                if m.size < 0 or m.size > _PKG_DECOMP_CAP - scanned:
+                    break
+                scanned += m.size
+                if not m.isfile():
+                    continue
+                name = _tar_strip_prefix(m.name)
                 if name == ".PKGINFO" and single is None:
-                    single, multi = _pkginfo_fields(
-                        tf.extractfile(m).read())
+                    raw = _tar_read_member_capped(
+                        tf, m, _PKG_CONTROL_CAP)
+                    if raw is None:
+                        raise ValueError(".PKGINFO exceeds size cap")
+                    single, multi = _pkginfo_fields(raw)
                 else:
                     score = _pkg_icon_score(name, m.size)
                     if (score is None or (best is not None
                                          and score >= best[0])):
                         continue
-                    best = (score, tf.extractfile(m).read())
+                    raw = _tar_read_member_capped(
+                        tf, m, _PKG_ICON_BYTES)
+                    if raw is None:
+                        continue
+                    best = (score, raw)
                     if best[0] <= -3 and single is not None:
                         break
+        except ValueError:
+            raise
         except Exception as e:
             dbg("F60 pkg stream: suppressed: %s" % e)
+        finally:
+            if tf is not None:
+                try:
+                    tf.close()
+                except Exception:
+                    pass
+            if bounded is not None:
+                bounded.close()
     if single is None:
         raise ValueError("no .PKGINFO in the package")
     return _pkg_rows(single, multi), (best[1] if best else None)
@@ -2486,9 +2656,10 @@ _TTC_FACE_CAP = 8
 # B26: font files are < 50 MB in practice – a larger "font" is not
 # worth the memory (the read in _font_faces is capped accordingly).
 _FONT_READ_CAP = 64 * 1024 * 1024
-# B25: per-table inflate cap for WOFF1 – a lying olen (a few KB of
-# stream declaring gigabytes) must not allocate the difference.
+# B25/S5: per-table and total inflate caps for WOFF1 – a lying olen
+# or many mid-sized tables inflating together must not exhaust RAM.
 _WOFF_TABLE_CAP = 64 * 1024 * 1024
+_WOFF_TOTAL_CAP = 64 * 1024 * 1024
 
 
 # → REF TXT-FONT-4
@@ -2512,17 +2683,31 @@ def _woff1_to_sfnt(data):
     num_tables = int.from_bytes(data[12:14], "big")
     if num_tables == 0 or 44 + 20 * num_tables > len(data):
         raise ValueError("WOFF directory broken")
-    tables = []
+    # S5: validate all directory entries and total decompressed size
+    # BEFORE inflating any table so multi-table bombs abort in O(n).
+    entries_meta = []
+    total_out = 12 + 16 * num_tables
+    if total_out > _WOFF_TOTAL_CAP:
+        raise ValueError("WOFF total size too large")
+    dir_end = 44 + 20 * num_tables
     for i in range(num_tables):
         p = 44 + 20 * i
         tag, toff, clen, olen, cks = struct.unpack(
             ">4sIIII", data[p:p + 20])
-        if toff + clen > len(data):
+        if toff < dir_end or toff + clen > len(data):
             raise ValueError("WOFF table out of range")
+        if clen > olen:
+            raise ValueError("WOFF table lengths invalid")
+        if olen > _WOFF_TABLE_CAP:
+            raise ValueError("WOFF table too large")
+        total_out += olen + ((-olen) % 4)
+        if total_out > _WOFF_TOTAL_CAP:
+            raise ValueError("WOFF total size too large")
+        entries_meta.append((tag, toff, clen, olen, cks))
+    tables = []
+    for tag, toff, clen, olen, cks in entries_meta:
         raw = data[toff:toff + clen]
         if clen != olen:
-            if olen > _WOFF_TABLE_CAP:
-                raise ValueError("WOFF table too large")
             raw = _zlib_decompress_capped(raw, olen)
         if len(raw) != olen:
             raise ValueError("WOFF table broken")
@@ -3281,14 +3466,28 @@ def _ics_data(path):
 
 def _eml_safe_filename(name):
     # S4: reduce an attachment header filename to a single safe
-    # basename – strip path separators and control characters and
-    # reject '.' / '..' traversal names.
+    # basename – strip path separators, ASCII control chars and
+    # Unicode BiDi override chars, reject '.'/'..', and clamp length
+    # safely below Linux NAME_MAX (255 bytes).
     if not name:
         return None
-    clean = re.sub(r"[\x00-\x1f\x7f]+", "", str(name))
+    clean = re.sub(r"[\x00-\x1f\x7f\u202a-\u202e\u2066-\u2069]+", "",
+                   str(name))
     clean = os.path.basename(clean.replace("\\", "/")).strip()
     if not clean or clean in (".", "..") or "/" in clean or "\\" in clean:
         return None
+    if len(clean.encode("utf-8")) > 200:
+        base, ext = os.path.splitext(clean)
+        ext_b = ext.encode("utf-8")
+        if len(ext_b) > 40:
+            ext = ""
+            ext_b = b""
+        budget = 200 - len(ext_b)
+        base_b = base.encode("utf-8")[:budget]
+        base = base_b.decode("utf-8", "ignore").rstrip(" .")
+        clean = (base or "attachment") + ext
+        if clean in (".", ".."):
+            return None
     return clean
 
 
