@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-nemo-previewer
+nemo-previewer-ng
 previewer.py – Version 1.24.1
 
 Entry point and Nemo integration: injects the preview panel into
 every Nemo window, loads the seven modules from the
-nemo-previewer-modules subfolder and enforces the version lock.
+nemo-previewer-ng-modules subfolder and enforces the version lock.
 """
 
 import sys
@@ -26,9 +26,9 @@ import os
 _HERE = os.path.dirname(os.path.abspath(__file__))
 if _HERE not in sys.path:
     sys.path.insert(0, _HERE)
-# 0.35.0: the seven modules live in the nemo-previewer-modules
+# 0.35.0: the seven modules live in the nemo-previewer-ng-modules
 # subfolder, placed first on the import path (→ REF ENT-MODDIR-1).
-_MODDIR = os.path.join(_HERE, "nemo-previewer-modules")
+_MODDIR = os.path.join(_HERE, "nemo-previewer-ng-modules")
 if os.path.isdir(_MODDIR) and _MODDIR not in sys.path:
     sys.path.insert(0, _MODDIR)
 
@@ -636,7 +636,7 @@ _provider_dict = {
     "get_name_and_desc": _get_name_and_desc,
 }
 
-Provider = type("NemoPreviewerProvider", tuple(_bases), _provider_dict)
+Provider = type("NemoPreviewerNGProvider", tuple(_bases), _provider_dict)
 
 
 # ------------------------- Gtk protocol filter -------------------------------
