@@ -28,6 +28,7 @@ import zlib
 import email
 import math
 import quopri
+import urllib.parse
 from email import policy
 import xml.etree.ElementTree as ElementTree
 
@@ -1083,13 +1084,53 @@ def _md_html_file_uri(path):
 
 
 # → REF TXT-DOC-110
+def _md_safe_local_path(base_dir, rel):
+    # S4: resolve a Markdown image/embed path and verify that its
+    # real filesystem target stays strictly inside base_dir (blocks
+    # ../ traversal, absolute paths, file:// escapes and symlinks
+    # pointing outside base_dir).
+    if not base_dir or not rel:
+        return None
+    raw = html.unescape(rel).strip()
+    if not raw or "\x00" in raw:
+        return None
+    if raw.lower().startswith("file:"):
+        parsed = urllib.parse.urlparse(raw)
+        if parsed.netloc and parsed.netloc.lower() != "localhost":
+            return None
+        cand = urllib.parse.unquote(parsed.path or "")
+        if not cand or "\x00" in cand:
+            return None
+    else:
+        clean = urllib.parse.unquote(
+            raw.split("#", 1)[0].split("?", 1)[0])
+        if not clean or "\x00" in clean:
+            return None
+        if os.path.isabs(clean) or clean.startswith(("/", "\\")):
+            return None
+        cand = os.path.join(base_dir, clean)
+    try:
+        base_real = os.path.realpath(base_dir)
+        cand_real = os.path.realpath(cand)
+        if (os.path.commonpath([base_real, cand_real]) != base_real
+                or cand_real == base_real):
+            return None
+        if not os.path.isfile(cand_real):
+            return None
+        return cand_real
+    except (ValueError, OSError):
+        return None
+
+
+# → REF TXT-DOC-110
 def _md_html_wikilink(m):
     target = m.group(1).strip()
     label = m.group(2)
     if label is None:
         label = target
     return ("<span class='md-wikilink' title='%s'>%s</span>"
-            % (target.replace("'", ""), label))
+            % (html.escape(html.unescape(target), quote=True),
+               html.escape(html.unescape(label), quote=True)))
 
 
 # → REF TXT-DOC-110
@@ -1105,37 +1146,48 @@ def _md_html_extras(markup, base_dir=None):
 
     def _embed(m):
         target = m.group(1).strip()
-        if base_dir:
-            full = os.path.join(base_dir, target)
-            if (target.lower().endswith(_MD_EMBED_IMG_EXTS)
-                    and os.path.exists(full)):
+        target_esc = html.escape(html.unescape(target), quote=True)
+        if base_dir and target.lower().endswith(_MD_EMBED_IMG_EXTS):
+            full = _md_safe_local_path(base_dir, target)
+            if full:
                 uri = _md_html_file_uri(full)
                 if uri:
-                    return ("<img src='%s' alt='%s'>"
-                            % (uri, target.replace("'", "")))
-        return "<span class='md-embed'>%s</span>" % target
+                    return ("<img src=\"%s\" alt=\"%s\">"
+                            % (html.escape(uri, quote=True), target_esc))
+        return "<span class='md-embed'>%s</span>" % target_esc
 
-    def _local_img(m):
-        src = m.group(1)
-        if "://" in src or src.startswith(("data:", "#", "/")):
-            return m.group(0)
-        if not base_dir:
-            return m.group(0)
-        full = os.path.join(base_dir, src)
-        if not os.path.exists(full):
-            return m.group(0)
+    def _local_img_attr(am):
+        quote = am.group(1) or '"'
+        src = am.group(2)
+        low = html.unescape(src).strip().lower()
+        if low.startswith(("data:", "#")):
+            return am.group(0)
+        if "://" in low and not low.startswith("file:"):
+            return am.group(0)
+        full = _md_safe_local_path(base_dir, src)
+        if not full:
+            return "src=%s%s" % (quote, quote)
         uri = _md_html_file_uri(full)
         if not uri:
-            return m.group(0)
-        return "<img src=\"%s\"" % uri
+            return "src=%s%s" % (quote, quote)
+        return "src=%s%s%s" % (quote, html.escape(uri, quote=True), quote)
+
+    def _local_img_tag(m):
+        tag = m.group(0)
+        tag = re.sub(
+            r"(?is)\bsrc\s*=\s*([\"'])([^\"']*)\1",
+            _local_img_attr, tag)
+        tag = re.sub(
+            r"(?is)\bsrc\s*=\s*()([^\s\"'<>]+)",
+            _local_img_attr, tag)
+        return tag
 
     for i in range(0, len(parts), 2):
         seg = parts[i]
         seg = re.sub(r"!\[\[([^\]|]+)\]\]", _embed, seg)
         seg = re.sub(r"\[\[([^\]|]+)(?:\|([^\]]+))?\]\]",
                      _md_html_wikilink, seg)
-        if base_dir:
-            seg = re.sub(r"<img src=\"([^\"]+)\"", _local_img, seg)
+        seg = re.sub(r"(?is)<img\b[^>]*>", _local_img_tag, seg)
         seg = re.sub(r"==([^=\n]+)==", r"<mark>\1</mark>", seg)
         seg = re.sub(r"%%[\s\S]*?%%", "", seg)
         seg = re.sub(r"(?<!~)~([^~\n]+)~(?!~)", r"<sub>\1</sub>", seg)
@@ -3122,6 +3174,19 @@ def _ics_data(path):
     return events
 
 
+def _eml_safe_filename(name):
+    # S4: reduce an attachment header filename to a single safe
+    # basename – strip path separators and control characters and
+    # reject '.' / '..' traversal names.
+    if not name:
+        return None
+    clean = re.sub(r"[\x00-\x1f\x7f]+", "", str(name))
+    clean = os.path.basename(clean.replace("\\", "/")).strip()
+    if not clean or clean in (".", "..") or "/" in clean or "\\" in clean:
+        return None
+    return clean
+
+
 # → REF TXT-DOC-91
 def _eml_attachment_rows(msg):
     # F54: every MIME part with a filename becomes a row of
@@ -3132,9 +3197,7 @@ def _eml_attachment_rows(msg):
             name = part.get_filename()
         except Exception:
             name = None
-        if not name:
-            continue
-        name = os.path.basename(name.replace("\\", "/")).strip()
+        name = _eml_safe_filename(name)
         if not name:
             continue
         try:
@@ -3148,13 +3211,23 @@ def _eml_attachment_rows(msg):
 
 # → REF TXT-DOC-92
 def _unique_target(folder, name):
-    # Conflict-free target: an existing file gets _1, _2 …
-    base, ext = os.path.splitext(name)
-    cand = os.path.join(folder, name)
+    # Conflict-free target: an existing file (or dangling symlink)
+    # gets _1, _2 …; S4 enforces basename sanitation and strict
+    # containment inside the chosen destination folder.
+    safe = _eml_safe_filename(name)
+    if not safe:
+        raise ValueError("unsafe attachment filename")
+    folder_real = os.path.realpath(folder)
+    base, ext = os.path.splitext(safe)
+    cand = os.path.join(folder_real, safe)
     n = 1
-    while os.path.exists(cand):
-        cand = os.path.join(folder, "%s_%d%s" % (base, n, ext))
+    while os.path.lexists(cand):
+        cand = os.path.join(folder_real, "%s_%d%s" % (base, n, ext))
         n += 1
+    cand_real = os.path.realpath(cand)
+    if (os.path.commonpath([folder_real, cand_real]) != folder_real
+            or os.path.dirname(cand_real) != folder_real):
+        raise ValueError("target escapes destination folder")
     return cand
 
 
@@ -3773,8 +3846,7 @@ class TextRendererMixin:
                     name = None
                 if not name:
                     continue
-                fname = os.path.basename(
-                    name.replace("\\", "/")).strip()
+                fname = _eml_safe_filename(name)
                 if not fname:
                     continue
                 if fname not in want:
@@ -3787,9 +3859,12 @@ class TextRendererMixin:
                 if not data:
                     errors.append("%s (no data)" % fname)
                     continue
-                target = _unique_target(folder, fname)
                 try:
-                    with open(target, "wb") as out:
+                    target = _unique_target(folder, fname)
+                    flags = (os.O_WRONLY | os.O_CREAT | os.O_EXCL
+                             | getattr(os, "O_NOFOLLOW", 0))
+                    fd = os.open(target, flags, 0o666)
+                    with os.fdopen(fd, "wb") as out:
                         out.write(data)
                     saved += 1
                 except Exception as e:
