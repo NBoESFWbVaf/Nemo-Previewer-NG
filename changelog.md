@@ -9,6 +9,12 @@ All notable changes to the Nemo Previewer are documented in this file. Format: [
 - Repo cleanup (user decision): the flat module copies in the repository root are gone – the seven `previewer_*.py` modules, `REFERENCE.md` and `po/de.po` live only in the subfolder `nemo-previewer-modules/`, as in the 1.0.0 release tree. The root keeps the entry point `previewer.py`, the docs and the pot file. The INSTALL copy steps now source the modules and the translation catalog from the subfolder (they had referenced root paths that the 1.0.0 tree no longer had). No code change, no version bump – the deployment layout is untouched.
 - Repo cleanup (user decision, follow-up): the two unused duplicate copies `previewer_render_select.py` and `previewer_render_util.py` in `nemo-previewer-modules/` are gone. They were byte-identical leftovers of the module-split era, imported by nothing (the code imports `previewer_select` and `previewer_util`); both were verified byte-identical to the current 1.19.3 modules immediately before deletion, so nothing newer was lost. The real modules are untouched. No code change, no version bump – the deployment layout is untouched.
 
+## \[1.24.9\] – 2026-12-07
+
+### Fixed
+
+- S7: harden SQLite inspection (`_sqlite_data` / `_is_sqlite`) with regular-file checks, percent-encoded `file://...?mode=ro&immutable=1` URI opening (zero `-wal`/`-shm`/`-journal` sidecars, works on read-only directories), `PRAGMA trusted_schema = OFF`, `PRAGMA query_only = ON`, `PRAGMA cell_size_check = ON`, compile-time `set_authorizer` whitelist, O(N) virtual-table skipping, SQL `LIMIT` + column/cell text caps, per-table error isolation, and bounded interruptible row counting (`100000+`) with combined opcode + 1.0 s wall-clock progress abort.
+
 ## \[1.24.8\] – 2026-12-07
 
 ### Fixed

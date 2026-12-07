@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """
 nemo-previewer-ng
-previewer_render_text.py – Version 1.24.8
+previewer_render_text.py – Version 1.24.9
 
 Text renderers: plain text and source code, Markdown, e-mail,
 e-books, vCards and the font waterfall preview.
@@ -23,6 +23,7 @@ import sqlite3
 import struct
 import tarfile
 import tempfile
+import time
 import zipfile
 import zlib
 import email
@@ -3587,40 +3588,175 @@ def _csv_data(path):
 
 _SQLITE_MAGIC = b"SQLite format 3\x00"   # 16-byte header
 _SQLITE_TABLE_CAP = 200                  # F6: max listed tables
+_SQLITE_COL_CAP = 64                     # S7: max listed columns per table
+_SQLITE_CELL_CHAR_CAP = 512              # S7: max display chars per cell
+_SQLITE_NAME_CHAR_CAP = 200              # S7: max display chars per table name
+_SQLITE_ROW_COUNT_CAP = 100000           # S7: interruptible row-count cap
 _SQLITE_COUNT_STEPS = 2000000            # F6: COUNT(*) opcode budget
+_SQLITE_PROGRESS_STEP = 5000             # S7: VM opcodes per deadline tick
+_SQLITE_TIMEOUT_SEC = 1.0                # S7: total wall-clock preview cap
+
+
+def _sqlite_ro_uri(path):
+    # S7: RFC 8089 file: URI with percent-encoded path bytes so ?, #, %
+    # and non-UTF-8 POSIX names cannot inject SQLite URI query parameters.
+    # mode=ro&immutable=1 prevents journal/WAL/SHM sidecars and locking.
+    raw = os.fsencode(os.path.abspath(path))
+    quoted = urllib.parse.quote_from_bytes(
+        b"/" + raw.lstrip(b"/"), safe=b"/")
+    return "file://%s?mode=ro&immutable=1" % quoted
+
+
+def _sqlite_is_virtual_table(sql):
+    # S7: linear O(N) check for CREATE VIRTUAL TABLE skipping SQL comments
+    # so untrusted virtual table modules are never instantiated.
+    if not isinstance(sql, str) or not sql:
+        return False
+    n = len(sql)
+    i = 0
+    tokens = []
+    while i < n and len(tokens) < 3:
+        ch = sql[i]
+        if ch.isspace():
+            i += 1
+        elif ch == "-" and i + 1 < n and sql[i + 1] == "-":
+            nl = sql.find("\n", i + 2)
+            i = n if nl < 0 else nl + 1
+        elif ch == "/" and i + 1 < n and sql[i + 1] == "*":
+            end = sql.find("*/", i + 2)
+            i = n if end < 0 else end + 2
+        elif ch.isalpha() or ch == "_":
+            j = i + 1
+            while j < n and (sql[j].isalnum() or sql[j] == "_"):
+                j += 1
+            tokens.append(sql[i:j].lower())
+            i = j
+        else:
+            break
+    return tokens == ["create", "virtual", "table"]
+
+
+def _sqlite_authorizer(action, arg1, arg2, _dbname, _source):
+    # S7: compile-time SQL whitelist for untrusted databases.
+    if action in (sqlite3.SQLITE_SELECT, sqlite3.SQLITE_READ):
+        return sqlite3.SQLITE_OK
+    if action == sqlite3.SQLITE_PRAGMA:
+        return (sqlite3.SQLITE_OK
+                if (arg1 or "").lower() == "table_info"
+                else sqlite3.SQLITE_DENY)
+    if action == sqlite3.SQLITE_FUNCTION:
+        return (sqlite3.SQLITE_OK
+                if (arg2 or "").lower() in ("count", "like")
+                else sqlite3.SQLITE_DENY)
+    return sqlite3.SQLITE_DENY
+
+
+_SQLITE_BIDI_CHARS = frozenset(
+    "\u061c\u200e\u200f"
+    "\u202a\u202b\u202c\u202d\u202e"
+    "\u2066\u2067\u2068\u2069"
+)
+
+
+def _sqlite_display_text(text, cap):
+    out = []
+    for ch in text:
+        if ch in ("\r", "\n", "\t"):
+            out.append(" ")
+        elif ord(ch) < 32 or 127 <= ord(ch) <= 159 or ch in _SQLITE_BIDI_CHARS:
+            continue
+        else:
+            out.append(ch)
+        if len(out) > cap:
+            return "".join(out[:cap]) + "…"
+    return "".join(out)
 
 
 # → REF TXT-DOC-64
 def _sqlite_data(path):
+    if not os.path.isfile(path):
+        raise ValueError("not a regular file")
     with open(path, "rb") as fh:
         if fh.read(16) != _SQLITE_MAGIC:
             raise ValueError("not an SQLite database (magic missing)")
     rows = []
     truncated = False
-    con = sqlite3.connect(path)
+    deadline = time.monotonic() + _SQLITE_TIMEOUT_SEC
+    step_budget = [0]
+
+    def _progress():
+        step_budget[0] += _SQLITE_PROGRESS_STEP
+        if (step_budget[0] >= _SQLITE_COUNT_STEPS
+                or time.monotonic() >= deadline):
+            return 1
+        return 0
+
+    con = sqlite3.connect(
+        _sqlite_ro_uri(path), uri=True, timeout=1.0, isolation_level=None)
     try:
-        con.execute("PRAGMA query_only = 1")
-        con.set_progress_handler(lambda: 1, _SQLITE_COUNT_STEPS)
-        tables = [r[0] for r in con.execute(
-            "SELECT name FROM sqlite_master WHERE type = 'table' "
-            "AND name NOT LIKE 'sqlite_%' ORDER BY name")]
+        con.execute("PRAGMA trusted_schema = OFF")
+        con.execute("PRAGMA query_only = ON")
+        con.execute("PRAGMA cell_size_check = ON")
+        con.set_authorizer(_sqlite_authorizer)
+        con.set_progress_handler(_progress, _SQLITE_PROGRESS_STEP)
+        tables = con.execute(
+            "SELECT name, sql FROM sqlite_master WHERE type = 'table' "
+            "AND name NOT LIKE 'sqlite\\_%' ESCAPE '\\' "
+            "ORDER BY name LIMIT ?",
+            (_SQLITE_TABLE_CAP + 1,),
+        ).fetchall()
         if len(tables) > _SQLITE_TABLE_CAP:
             truncated = True
             tables = tables[:_SQLITE_TABLE_CAP]
-        for name in tables:
+        for name, sql in tables:
+            if not isinstance(name, str) or "\x00" in name:
+                continue
+            disp_name = _sqlite_display_text(name, _SQLITE_NAME_CHAR_CAP)
+            if _sqlite_is_virtual_table(sql):
+                rows.append((disp_name, "…", "…"))
+                continue
             q = '"%s"' % name.replace('"', '""')
-            cols = ", ".join(
-                r[1] for r in con.execute(
-                    'PRAGMA table_info(%s)' % q))
+            step_budget[0] = 0
             try:
-                count = con.execute(
-                    "SELECT COUNT(*) FROM %s" % q).fetchone()[0]
-            except sqlite3.OperationalError as e:
-                dbg("text/_sqlite_data: count aborted (%s): %s"
+                col_names = [
+                    r[1] for r in con.execute(
+                        'PRAGMA table_info(%s)' % q)
+                    if isinstance(r[1], str)
+                ]
+                if len(col_names) > _SQLITE_COL_CAP:
+                    cols = ", ".join(col_names[:_SQLITE_COL_CAP]) + ", …"
+                else:
+                    cols = ", ".join(col_names)
+                cols = _sqlite_display_text(cols, _SQLITE_CELL_CHAR_CAP)
+            except (sqlite3.DatabaseError, ValueError) as e:
+                dbg("text/_sqlite_data: table_info failed (%s): %s"
                     % (name, e))
+                cols = "…"
+            if time.monotonic() >= deadline:
                 count = "…"
-            rows.append((name, cols, str(count)))
+            else:
+                step_budget[0] = 0
+                try:
+                    # S7: bounded subquery avoids uninterruptible OP_Count
+                    # full-tree scans on multi-GB databases.
+                    res = con.execute(
+                        "SELECT COUNT(*) FROM (SELECT 1 FROM %s LIMIT ?)" % q,
+                        (_SQLITE_ROW_COUNT_CAP + 1,),
+                    ).fetchone()
+                    n = res[0] if res else 0
+                    count = ("%d+" % _SQLITE_ROW_COUNT_CAP
+                             if n > _SQLITE_ROW_COUNT_CAP else str(n))
+                except (sqlite3.DatabaseError, ValueError) as e:
+                    dbg("text/_sqlite_data: count aborted (%s): %s"
+                        % (name, e))
+                    count = "…"
+            rows.append((disp_name, cols, str(count)))
     finally:
+        try:
+            con.set_progress_handler(None, 0)
+            con.set_authorizer(None)
+        except Exception:
+            pass
         con.close()
     return rows, truncated
 
@@ -5288,7 +5424,7 @@ class TextRendererMixin:
         return False
 
 
-PREVIEWER_VERSION = "1.24.8"
+PREVIEWER_VERSION = "1.24.9"
 dbg("previewer_render_text %s loaded (F31: text/markdown/EML/e-book/font; "
     "F7: vCard contact card; F44: syntax highlighting via source_path; "
     "F8: CSV table; F6: SQLite overview; F52: ICS events; "
