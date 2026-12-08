@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """
 nemo-previewer-ng
-previewer_render_media.py – Version 1.24.16
+previewer_render_media.py – Version 1.24.17
 
 Media renderers: images and SVG (EXIF-aware), audio with player
 and seek bar, video info tiles.
@@ -53,6 +53,7 @@ from previewer_util import (
 HAVE_GST = None
 Gst = None
 GstPbutils = None
+_MAX_MEDIA_DUR_SEC = 100 * 365 * 86400
 
 
 # → REF MED-DOC-47
@@ -1056,7 +1057,7 @@ class MediaRendererMixin:
         def work():
             tags, duration, image_bytes = {}, -1, None
             clock_none = getattr(Gst, "CLOCK_TIME_NONE", (1 << 64) - 1)
-            max_dur_ns = 100 * 365 * 86400 * Gst.SECOND
+            max_dur_ns = _MAX_MEDIA_DUR_SEC * Gst.SECOND
             try:
                 info = probe(uri)
                 raw_dur = info.get_duration()
@@ -1136,10 +1137,18 @@ class MediaRendererMixin:
                 dbg("Discoverer error: %s" % e)
             if getattr(self, "_destroyed", False) or self._path != path:
                 return
-            GLib.idle_add(self._media_probe_done, path, uri, finish,
-                          tags, duration, image_bytes)
+            try:
+                GLib.idle_add(self._media_probe_done, path, uri, finish,
+                              tags, duration, image_bytes)
+            except Exception as e:
+                dbg("Discoverer idle return failed: %s" % e)
 
-        threading.Thread(target=work, daemon=True).start()
+        try:
+            threading.Thread(target=work, daemon=True).start()
+        except Exception as e:
+            dbg("Discoverer thread start failed: %s" % e)
+            GLib.idle_add(self._media_probe_done, path, uri, finish,
+                          {}, -1, None)
 
     # → REF MED-DOC-25
     def _media_probe_done(self, path, uri, finish, tags, duration,
@@ -1463,10 +1472,9 @@ class MediaRendererMixin:
                 if bus is not None:
                     bus.add_signal_watch()
                     self._playbin_bus = bus
-                    self._playbin_bus_hids = [
-                        bus.connect("message::eos", self._on_player_eos),
-                        bus.connect("message::error", self._on_player_error),
-                    ]
+                    for sig, cb in (("message::eos", self._on_player_eos),
+                                    ("message::error", self._on_player_error)):
+                        self._playbin_bus_hids.append(bus.connect(sig, cb))
             except Exception as e:
                 dbg("media/_playbin_set_uri: bus setup suppressed: %s" % e)
         try:
@@ -1536,7 +1544,14 @@ class MediaRendererMixin:
         self._btn_play.set_sensitive(playable)
         player_box.pack_start(self._btn_play, False, False, 0)
 
-        safe_dur = duration if isinstance(duration, (int, float)) and duration > 0 else 1
+        safe_dur = (
+            int(duration)
+            if (isinstance(duration, (int, float))
+                and not isinstance(duration, bool)
+                and math.isfinite(duration)
+                and 0 < duration <= _MAX_MEDIA_DUR_SEC)
+            else 1
+        )
         self._seek_scale = Gtk.Scale.new_with_range(
             Gtk.Orientation.HORIZONTAL, 0, max(safe_dur, 1), 1)
         self._seek_scale.set_value(0)
@@ -1576,6 +1591,12 @@ class MediaRendererMixin:
                     and self._audio_path == getattr(self, "_path", None)):
                 GLib.idle_add(self._dauerplay_advance, self._audio_path)
                 return
+            if self._progress_timer:
+                try:
+                    GLib.source_remove(self._progress_timer)
+                except Exception:
+                    pass
+                self._progress_timer = 0
             self._playbin.seek_simple(
                 Gst.Format.TIME,
                 Gst.SeekFlags.FLUSH | Gst.SeekFlags.KEY_UNIT, 0)
@@ -1703,15 +1724,18 @@ class MediaRendererMixin:
             return False
         try:
             clock_none = getattr(Gst, "CLOCK_TIME_NONE", (1 << 64) - 1)
+            max_dur_ns = _MAX_MEDIA_DUR_SEC * Gst.SECOND
             ok_st, state, pending = self._playbin.get_state(0)
             if state == Gst.State.NULL and pending == Gst.State.VOID_PENDING:
                 return False
             ok, dur = self._playbin.query_duration(Gst.Format.TIME)
-            if ok and 0 < dur < clock_none:
+            if ok and 0 < dur < clock_none and dur <= max_dur_ns:
                 val_f = float(value)
                 if not math.isfinite(val_f):
                     return False
-                upper = max(float(scale.get_adjustment().get_upper()), 1.0)
+                upper = float(scale.get_adjustment().get_upper())
+                if not math.isfinite(upper) or upper <= 0.0:
+                    upper = 1.0
                 frac = max(0.0, min(1.0, val_f / upper))
                 target_ns = max(0, min(int(dur), int(frac * dur)))
                 self._playbin.seek_simple(
@@ -1736,13 +1760,14 @@ class MediaRendererMixin:
                 self._progress_timer = 0
                 return False
             clock_none = getattr(Gst, "CLOCK_TIME_NONE", (1 << 64) - 1)
+            max_dur_ns = _MAX_MEDIA_DUR_SEC * Gst.SECOND
             ok, pos = self._playbin.query_position(Gst.Format.TIME)
             ok2, dur = self._playbin.query_duration(Gst.Format.TIME)
-            if ok and 0 <= pos < clock_none:
+            if ok and 0 <= pos < clock_none and pos <= max_dur_ns:
                 lbl = getattr(self, "_pos_label", None)
                 if lbl is not None:
                     lbl.set_text(format_seconds(pos // Gst.SECOND))
-                if ok2 and 0 < dur < clock_none:
+                if ok2 and 0 < dur < clock_none and dur <= max_dur_ns:
                     # → REF MED-SEEK-1
                     self._ensure_seek_range(dur)
                     self._update_seek_pos(pos)
@@ -1755,11 +1780,12 @@ class MediaRendererMixin:
         scale = getattr(self, "_seek_scale", None)
         if scale is None:
             return
-        upper = max(1, int(dur_ns // Gst.SECOND))
+        upper = max(1, min(_MAX_MEDIA_DUR_SEC, int(dur_ns // Gst.SECOND)))
         adj = scale.get_adjustment()
-        if abs(adj.get_upper() - upper) > 1:
-            dbg("Slider range adjusted: 0–%d s (was 0–%d s)"
-                % (upper, int(adj.get_upper())))
+        cur_upper = adj.get_upper()
+        if not math.isfinite(cur_upper) or abs(cur_upper - upper) > 1:
+            dbg("Slider range adjusted: 0–%d s (was 0–%s s)"
+                % (upper, int(cur_upper) if math.isfinite(cur_upper) else "?"))
             adj.configure(0.0, 0.0, float(upper), 1.0, 10.0, 0.0)
 
     # → REF MED-DOC-40
@@ -1852,15 +1878,16 @@ class MediaRendererMixin:
 
     # → REF MED-DAUERPLAY-1
     def _dauerplay_watch(self, path):
-        # F79: one Gio file monitor on the PLAYING audio file –
+        # F79/B1: one Gio file monitor on the PLAYING audio file –
         # deleting it (from Nemo or outside) advances to the next
-        # audio file in the folder while Dauerplay is on. Same
-        # pattern as the x-bit monitor (F74).
+        # audio file in the folder while Dauerplay is on. Never arm
+        # a monitor once teardown has started.
         try:
             if getattr(self, "_dauerplay_mon", None) is not None:
                 self._dauerplay_mon.cancel()
                 self._dauerplay_mon = None
-            if not path or not getattr(self, "_dauerplay", False):
+            if (not path or getattr(self, "_destroyed", False)
+                    or not getattr(self, "_dauerplay", False)):
                 return
             mon = Gio.File.new_for_path(path).monitor_file(
                 Gio.FileMonitorFlags.NONE, None)
@@ -1892,11 +1919,15 @@ class MediaRendererMixin:
 
     # → REF MED-DAUERPLAY-1
     def _dauerplay_advance(self, deleted):
-        # F79: the next audio file ALPHABETICALLY after the deleted
-        # one (wrap-around to the first when it was the last) –
-        # rendered through the normal set_selection path, so
+        # F79/B3: the next audio file ALPHABETICALLY after the deleted
+        # or finished one (wrap-around to the first when it was the
+        # last) – rendered through the normal set_selection path, so
         # preview, x-bit/print buttons and auto-play stay in sync.
-        if getattr(self, "_destroyed", False):
+        if (getattr(self, "_destroyed", False)
+                or not getattr(self, "_dauerplay", False)):
+            return False
+        cur = getattr(self, "_path", None)
+        if cur and cur != deleted and os.path.exists(cur):
             return False
         try:
             folder = os.path.dirname(deleted) or "."
@@ -1908,7 +1939,11 @@ class MediaRendererMixin:
             exts = (".mp3", ".flac", ".ogg", ".opus",
                     ".m4a", ".wav", ".wma")
             old_name = os.path.basename(deleted)
-            audio = [f for f in entries if f.lower().endswith(exts)]
+            audio = [
+                f for f in entries
+                if f.lower().endswith(exts)
+                and os.path.isfile(os.path.join(folder, f))
+            ]
             nxt = None
             after = [f for f in audio if f > old_name]
             if after:
@@ -2120,9 +2155,15 @@ class MediaRendererMixin:
                 else:
                     store.append([_("Info:"), _("no tags found")])
                 return False
-            GLib.idle_add(apply)
+            try:
+                GLib.idle_add(apply)
+            except Exception as e:
+                dbg("media/_tags_aux_fill: idle failed: %s" % e)
 
-        threading.Thread(target=worker, daemon=True).start()
+        try:
+            threading.Thread(target=worker, daemon=True).start()
+        except Exception as e:
+            dbg("media/_tags_aux_fill: thread start failed: %s" % e)
 
     # → REF MED-DOC-49
     def _more_button(self, handler):
@@ -2145,7 +2186,7 @@ class MediaRendererMixin:
         return btn
 
 
-PREVIEWER_VERSION = "1.24.16"
+PREVIEWER_VERSION = "1.24.17"
 dbg("previewer_render_media %s loaded (F31: image/SVG/audio/video "
     "renderer; F79: Dauerplay toggle; R9/B7 discipline and caps stay)"
     % PREVIEWER_VERSION)

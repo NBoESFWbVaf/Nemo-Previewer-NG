@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """
 nemo-previewer-ng
-previewer_select.py – Version 1.24.16
+previewer_select.py – Version 1.24.17
 
 Selection detection: reads the currently selected file from the
 Nemo view via selection signals, vtable access and GTK/ATK
@@ -27,17 +27,6 @@ if _HERE not in sys.path:
     sys.path.insert(0, _HERE)
 
 from previewer_util import dbg, diag, type_name, walk
-
-
-class _NativeGList(ctypes.Structure):
-    pass
-
-
-_NativeGList._fields_ = [
-    ("data", ctypes.c_void_p),
-    ("next", ctypes.POINTER(_NativeGList)),
-    ("prev", ctypes.POINTER(_NativeGList)),
-]
 
 
 # → REF SEL-DOC-1
@@ -830,5 +819,5 @@ class SelectionReader:
 
 
 # Version: checked at load time by the entry point (previewer.py).
-PREVIEWER_VERSION = "1.24.16"
+PREVIEWER_VERSION = "1.24.17"
 dbg("previewer_select %s loaded" % PREVIEWER_VERSION)

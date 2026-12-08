@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """
 nemo-previewer-ng
-previewer_panel.py – Version 1.24.16
+previewer_panel.py – Version 1.24.17
 
 Panel core: file-type dispatch, preview widgets and configuration;
 inherits the toolbar and renderer mixins and paints the panel
@@ -204,8 +204,8 @@ def _salvage_config_ini(raw_text):
         s = line.strip()
         if not s or s.startswith("#") or s.startswith(";"):
             continue
-        if s.startswith("[") and s.endswith("]"):
-            sec = s[1:-1].strip()
+        if s.startswith("["):
+            sec = (s[1:-1] if s.endswith("]") else s[1:]).strip()
             saw_section = True
             in_section = (sec == "previewer")
             continue
@@ -1192,8 +1192,10 @@ class PreviewPanel(PreviewToolbarMixin, MediaRendererMixin, DocsRendererMixin,
 
     # → REF PAN-DOC-14
     def _apply_scale(self):
-        # R3: the rescale follows the pdf pattern (K12) – generation
+        # R3/B1: the rescale follows the pdf pattern (K12) – generation
         # guard + one item per idle step, never a sync backlog.
+        if self._destroyed:
+            return
         self._img_scale_gen += 1
         GLib.idle_add(self._scale_step, 0, self._img_scale_gen)
 
@@ -1798,6 +1800,8 @@ class PreviewPanel(PreviewToolbarMixin, MediaRendererMixin, DocsRendererMixin,
                 widget.handler_disconnect(hid)
             except Exception:
                 pass
+        if self._destroyed:
+            return
         GLib.idle_add(self._aux_calibrate)
 
     def _aux_calibrate(self):
@@ -2540,7 +2544,7 @@ class PreviewPanel(PreviewToolbarMixin, MediaRendererMixin, DocsRendererMixin,
             dbg("panel/_update_rec_dot: suppressed: %s" % e)
 
 
-PREVIEWER_VERSION = "1.24.16"
+PREVIEWER_VERSION = "1.24.17"
 dbg("previewer_panel %s loaded (F28/F29/F31 core: dispatch, helpers, "
     "config; renderers and toolbar as mixins)"
     % PREVIEWER_VERSION)

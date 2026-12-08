@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """
 nemo-previewer-ng
-previewer_toolbar.py – Version 1.24.16
+previewer_toolbar.py – Version 1.24.17
 
 Panel toolbar and settings window: action bar, preview toggle,
 Ctrl+Alt+P shortcut and all preference widgets.
@@ -29,7 +29,6 @@ from previewer_util import (
     set_debug_log,
     pick_icon,
     pack_hint,
-    PANEL_MIN_WIDTH,
     DEFAULT_PREVIEW_MAX_WIDTH,
     CONF_INT_BOUNDS, CONF_FONT_SAMPLE_MAX_LEN,
     clamp_config_int,
@@ -584,6 +583,8 @@ class PreviewToolbarMixin:
     def _on_line_spacing_changed(self, spin):
         # F25: the value lands in memory at once; saving and the
         # re-render wait for the spin to go QUIET (400 ms).
+        if getattr(self, "_destroyed", False):
+            return
         value = clamp_config_int(
             "text_line_spacing", spin.get_value(),
             self._conf_text_line_spacing)
@@ -591,7 +592,11 @@ class PreviewToolbarMixin:
             return
         self._conf_text_line_spacing = value
         if self._spacing_render_id is not None:
-            GLib.source_remove(self._spacing_render_id)
+            try:
+                GLib.source_remove(self._spacing_render_id)
+            except Exception as e:
+                dbg("toolbar/_on_line_spacing_changed: suppressed: %s" % e)
+            self._spacing_render_id = None
         self._spacing_render_id = GLib.timeout_add(
             400, self._on_line_spacing_quiet)
 
@@ -613,6 +618,8 @@ class PreviewToolbarMixin:
         # descriptions of explicit fonts – the CSS reload alone no
         # longer restyles the open text preview. F25 pattern:
         # render once after the spin went QUIET (400 ms).
+        if getattr(self, "_destroyed", False):
+            return
         value = clamp_config_int(
             "text_font_size", spin.get_value(),
             self._conf_text_font_size)
@@ -620,7 +627,11 @@ class PreviewToolbarMixin:
             return
         self._conf_text_font_size = value
         if self._textsize_render_id is not None:
-            GLib.source_remove(self._textsize_render_id)
+            try:
+                GLib.source_remove(self._textsize_render_id)
+            except Exception as e:
+                dbg("toolbar/_on_text_size_changed: suppressed: %s" % e)
+            self._textsize_render_id = None
         self._textsize_render_id = GLib.timeout_add(
             400, self._on_text_size_quiet)
 
@@ -777,9 +788,16 @@ class PreviewToolbarMixin:
                                  DEFAULT_PREVIEW_MAX_WIDTH)
                     and getattr(self, "_maxwidth_timer_id", None) is None):
                 return
+            if getattr(self, "_destroyed", False):
+                return
             self._pending_max_width = value
             if getattr(self, "_maxwidth_timer_id", None) is not None:
-                GLib.source_remove(self._maxwidth_timer_id)
+                try:
+                    GLib.source_remove(self._maxwidth_timer_id)
+                except Exception as e:
+                    dbg("toolbar/_on_max_width_changed: timer suppressed: %s"
+                        % e)
+                self._maxwidth_timer_id = None
             self._maxwidth_timer_id = GLib.timeout_add(
                 350, self._on_max_width_quiet)
         except Exception as e:
@@ -893,13 +911,14 @@ class PreviewToolbarMixin:
 
     # → REF TB-DOC-22
     def _xbit_watch(self, path):
-        # F74: one Gio file monitor on the previewed file – a
-        # permission flip from outside refreshes the button live.
+        # F74/B1: one Gio file monitor on the previewed file – a
+        # permission flip from outside refreshes the button live;
+        # never arm a new monitor once teardown started.
         try:
             if getattr(self, "_xbit_mon", None) is not None:
                 self._xbit_mon.cancel()
                 self._xbit_mon = None
-            if not path:
+            if not path or getattr(self, "_destroyed", False):
                 return
             mon = Gio.File.new_for_path(path).monitor_file(
                 Gio.FileMonitorFlags.NONE, None)
@@ -1127,7 +1146,7 @@ class PreviewToolbarMixin:
             self._btn_archive.hide()
 
 
-PREVIEWER_VERSION = "1.24.16"
+PREVIEWER_VERSION = "1.24.17"
 dbg("previewer_toolbar %s loaded (F29: action bar, settings dialog, "
     "Ctrl+Alt+P shortcut as its own mixin)"
     % PREVIEWER_VERSION)

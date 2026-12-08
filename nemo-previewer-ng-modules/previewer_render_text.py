@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """
 nemo-previewer-ng
-previewer_render_text.py – Version 1.24.16
+previewer_render_text.py – Version 1.24.17
 
 Text renderers: plain text and source code, Markdown, e-mail,
 e-books, vCards and the font waterfall preview.
@@ -21,6 +21,7 @@ import html
 import io
 import shutil
 import sqlite3
+import stat
 import struct
 import tarfile
 import tempfile
@@ -2554,7 +2555,7 @@ def _deb_data(path):
 
 # → REF TXT-DOC-34
 def _rpm_section(data, pos):
-    if pos + 16 > len(data) or data[pos:pos + 3] != b"\x8e\xad\xe8":
+    if pos < 0 or pos + 16 > len(data) or data[pos:pos + 3] != b"\x8e\xad\xe8":
         raise ValueError(_("RPM header magic missing at offset %d") % pos)
     n, size = struct.unpack(">II", data[pos + 8:pos + 16])
     i0 = pos + 16
@@ -2571,18 +2572,22 @@ def _rpm_value(index, store, tag):
     for (t, typ, off, cnt) in index:
         if t != tag or off >= len(store):
             continue
-        chunk = store[off:]
         # RPM header types: 6 = STRING, 8 = STRING_ARRAY, 9 = I18NSTRING,
-        # 4 = INT32. Bounded maxsplit prevents O(store_size) splits.
+        # 4 = INT32 (unsigned uint32 in RPM spec). Bound decode slices to
+        # avoid Pango/memory stalls on crafted NUL-less blobs.
         if typ in (6, 9):
-            return chunk.split(b"\x00", 1)[0].decode("utf-8", "replace")
+            chunk = store[off:off + 65536]
+            return chunk.split(b"\x00", 1)[0].decode("utf-8", "replace")[:16384]
         if typ == 8:
-            cap = min(cnt, 4096) if cnt and cnt > 0 else 4096
+            if not cnt or cnt <= 0:
+                return None
+            cap = min(cnt, 4096)
+            chunk = store[off:off + 262144]
             parts = chunk.split(b"\x00", cap)[:cap]
-            out = [p.decode("utf-8", "replace") for p in parts if p]
+            out = [p.decode("utf-8", "replace")[:512] for p in parts if p]
             return out or None
         if typ == 4 and off + 4 <= len(store):
-            return struct.unpack(">i", store[off:off + 4])[0]
+            return struct.unpack(">I", store[off:off + 4])[0]
     return None
 
 
@@ -2594,11 +2599,11 @@ def _rpm_rows(index, store):
     ver, rel = s(1001), s(1002)
     version = "%s-%s" % (ver, rel) if ver and rel else (ver or rel)
     size = _rpm_value(index, store, 1009)
-    size = human_size(size) if isinstance(size, int) else None
+    size = human_size(size) if (isinstance(size, int) and size >= 0) else None
     reqs = _rpm_value(index, store, 1049)
     if isinstance(reqs, list):
         reqs = ", ".join(r for r in reqs if not r.startswith(
-            ("rpmlib(", "config(", "rtld(")))
+            ("rpmlib(", "config(", "rtld(")))[:16384]
     else:
         reqs = None
     rows = [(_("Package name"), s(1000)),
@@ -2618,8 +2623,21 @@ def _rpm_rows(index, store):
 
 # → REF TXT-DOC-37
 def _rpm_data(path):
-    with open(path, "rb") as fh:
-        data = fh.read(_PKG_HEADER_CAP)
+    open_flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0)
+    fd = os.open(path, open_flags)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError("not a regular RPM file")
+        with os.fdopen(fd, "rb") as fh:
+            fd = -1
+            data = fh.read(_PKG_HEADER_CAP)
+    finally:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
     if len(data) < 96 or data[0:4] != b"\xed\xab\xee\xdb":
         raise ValueError("not an RPM (lead magic missing)")
     _sig_idx, _sig_store, end = _rpm_section(data, 96)
@@ -5533,7 +5551,7 @@ class TextRendererMixin:
         # never rasterizes synchronously inside size-allocate, so
         # rapid width toggles collapse into ONE render at the settled
         # column width and GTK3 never drops the follow-up relayout.
-        if not self._font_wf:
+        if getattr(self, "_destroyed", False) or not self._font_wf:
             return
         self._font_scale_gen = getattr(self, "_font_scale_gen", 0) + 1
         gen = self._font_scale_gen
@@ -5596,7 +5614,7 @@ class TextRendererMixin:
         return False
 
 
-PREVIEWER_VERSION = "1.24.16"
+PREVIEWER_VERSION = "1.24.17"
 dbg("previewer_render_text %s loaded (F31: text/markdown/EML/e-book/font; "
     "F7: vCard contact card; F44: syntax highlighting via source_path; "
     "F8: CSV table; F6: SQLite overview; F52: ICS events; "

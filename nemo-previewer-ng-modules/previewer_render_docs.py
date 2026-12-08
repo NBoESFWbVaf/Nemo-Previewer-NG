@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """
 nemo-previewer-ng
-previewer_render_docs.py – Version 1.24.16
+previewer_render_docs.py – Version 1.24.17
 
 Document renderers: PDF as scrollable pages, office documents
 via LibreOffice background conversion with caching.
@@ -403,6 +403,8 @@ class DocsRendererMixin:
 
     # → REF DOC-DOC-9
     def _on_pdf_scrolled(self, adj):
+        if getattr(self, "_destroyed", False):
+            return False
         imgs = self._pdf_imgs
         if not imgs or self._pdf_page_label is None:
             return False
@@ -450,6 +452,8 @@ class DocsRendererMixin:
 
     # → REF DOC-DOC-11
     def _apply_pdf_scale(self):
+        if getattr(self, "_destroyed", False):
+            return
         srcs = self._pdf_src
         imgs = self._pdf_imgs
         if not srcs or not imgs:
@@ -1006,7 +1010,7 @@ class DocsRendererMixin:
         page.render_for_printing(cr)
 
 
-PREVIEWER_VERSION = "1.24.16"
+PREVIEWER_VERSION = "1.24.17"
 dbg("previewer_render_docs %s loaded (F31: PDF/office renderer; "
     "page caps and LibreOffice cache stay)"
     % PREVIEWER_VERSION)

@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """
 nemo-previewer-ng
-previewer_util.py – Version 1.24.16
+previewer_util.py – Version 1.24.17
 
 Shared helpers and constants: logging and diagnostics, step
 trace, type helpers, pixbuf and byte-reading helpers.
@@ -50,9 +50,11 @@ class _PoTranslations(gettext.NullTranslations):
 _PO_MAX_BYTES = 512 * 1024
 _PO_LANG_RE = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
 _PO_FMT_TOKEN_RE = re.compile(
-    r"%(?:%|(?:\(([^)]+)\))?[#0\-+]?(\*|\d+)?(?:\.(\*|\d+))?[hlL]?"
-    r"([diouxXeEfFgGcrsa]))"
+    r"%(?:%|(?:\(([^)]+)\))?(?:"
+    r"[#0\-+ ]?(\*|\d+)?(?:\.(\*|\d+))?[hlL]?([diouxXeEfFgG])|"
+    r"[#0\-+]?(\*|\d+)?(?:\.(\*|\d+))?[hlL]?([crsa])))"
 )
+_PO_DIRECTIVE_RE = re.compile(r"^(msgctxt|msgid_plural|msgid|msgstr(?:\[\d+\])?)\s+(.*)$")
 
 
 def _po_fmt_group(conv):
@@ -85,7 +87,11 @@ def _po_fmt_specs(text):
             has_escaped = True
             pos = m.end()
             continue
-        name, width, prec, conv = m.group(1), m.group(2), m.group(3), m.group(4)
+        name = m.group(1)
+        if m.group(4) is not None:
+            width, prec, conv = m.group(2), m.group(3), m.group(4)
+        else:
+            width, prec, conv = m.group(5), m.group(6), m.group(7)
         if width == "*":
             specs.append((None, "int"))
         if prec == "*":
@@ -101,12 +107,17 @@ def _po_fmt_compatible(msgid, msgstr):
     k_specs, k_esc, k_bad = _po_fmt_specs(msgid)
     if k_bad or (not k_specs and not k_esc):
         return True
-    v_specs, _, v_bad = _po_fmt_specs(msgstr)
+    v_specs, _v_esc, v_bad = _po_fmt_specs(msgstr)
     if v_bad:
         return False
     if not k_specs:
         return not v_specs
-    k_named = {k: t for k, t in k_specs if k is not None}
+    k_named = {}
+    for k, t in k_specs:
+        if k is not None:
+            if k in k_named and k_named[k] != t:
+                return False
+            k_named[k] = t
     k_pos = [t for k, t in k_specs if k is None]
     if k_named and k_pos:
         return False
@@ -152,17 +163,17 @@ def _po_unesc(text):
 
 
 def _po_inner(part):
-    # Strip the enclosing quotes of one po segment, keep inner spaces.
+    # Strip enclosing quotes of one .po string literal; returns None if malformed.
     part = part.strip()
     if len(part) >= 2 and part[0] == '"' and part[-1] == '"':
         return part[1:-1]
-    return part
+    return None
 
 
 def _po_read(path):
     # B5: hardened .po parser – TOCTOU-free bounded read (O_NONBLOCK +
-    # fstat + 512 KB cap), skips fuzzy/untranslated entries, and rejects
-    # translations whose % placeholders are incompatible with msgid.
+    # fstat + 512 KB cap), skips fuzzy/msgctxt/plural/malformed/untranslated
+    # entries, and rejects translations with incompatible % placeholders.
     open_flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0)
     try:
         fd = os.open(path, open_flags)
@@ -191,20 +202,27 @@ def _po_read(path):
     val = ""
     mode = 0
     is_fuzzy = False
+    has_ctx = False
+    has_plural = False
+    bad_entry = False
 
     def store():
-        if key and val and not is_fuzzy:
+        if key and val and not (is_fuzzy or has_ctx or has_plural or bad_entry):
             if _po_fmt_compatible(key, val):
                 entries[key] = val
 
     def flush():
-        nonlocal key, val, mode, is_fuzzy
+        nonlocal key, val, mode, is_fuzzy, has_ctx, has_plural, bad_entry
         if mode == 2:
             store()
+        if mode != 0 or has_ctx or has_plural or bad_entry:
             key = None
             val = ""
             mode = 0
             is_fuzzy = False
+            has_ctx = False
+            has_plural = False
+            bad_entry = False
 
     for line in lines:
         s = line.strip()
@@ -213,20 +231,50 @@ def _po_read(path):
             is_fuzzy = False
             continue
         if s[0] == "#":
-            flush()
+            if mode == 2 or has_plural:
+                flush()
             if s.startswith("#,") and re.search(r"\bfuzzy\b", s[2:]):
                 is_fuzzy = True
             continue
-        if s.startswith("msgid "):
-            flush()
-            key = _po_unesc(_po_inner(s[6:]))
-            val = ""
-            mode = 1
-        elif s.startswith("msgstr "):
-            val = _po_unesc(_po_inner(s[7:]))
-            mode = 2
+        m = _PO_DIRECTIVE_RE.match(s)
+        if m:
+            kw, rest = m.group(1), m.group(2)
+            if kw == "msgctxt":
+                flush()
+                has_ctx = True
+                mode = 3
+            elif kw == "msgid":
+                if mode in (1, 2) or has_plural:
+                    flush()
+                inner = _po_inner(rest)
+                if inner is None:
+                    bad_entry = True
+                    key = None
+                else:
+                    key = _po_unesc(inner)
+                val = ""
+                mode = 1
+            elif kw == "msgid_plural":
+                has_plural = True
+                mode = 3
+            elif kw == "msgstr":
+                inner = _po_inner(rest)
+                if inner is None:
+                    bad_entry = True
+                    val = ""
+                else:
+                    val = _po_unesc(inner)
+                mode = 2
+            else:
+                # msgstr[N] plural form – skip for singular gettext() table
+                has_plural = True
+                mode = 3
         elif s[0] == '"':
-            part = _po_unesc(_po_inner(s))
+            inner = _po_inner(s)
+            if inner is None:
+                bad_entry = True
+                continue
+            part = _po_unesc(inner)
             if mode == 1 and key is not None:
                 key += part
             elif mode == 2:
@@ -286,11 +334,13 @@ TOGGLE_ACCEL_MODS = Gdk.ModifierType.CONTROL_MASK | Gdk.ModifierType.MOD1_MASK
 # enables it; XDG_STATE_HOME is the standard place for user logs.
 DEBUG_LOG_CAP = 512 * 1024
 DEBUG_LOG_MAX_AGE = 7 * 86400  # F65b: retention, logs vanish after a week
+_XDG_STATE_HOME = os.environ.get("XDG_STATE_HOME", "").strip()
 LOG_DIR = os.path.join(
-    os.environ.get("XDG_STATE_HOME")
-    or os.path.expanduser("~/.local/state"),
+    _XDG_STATE_HOME if (_XDG_STATE_HOME and os.path.isabs(_XDG_STATE_HOME))
+    else os.path.expanduser("~/.local/state"),
     "nemo-previewer-ng")
 LOG_FILE = os.path.join(LOG_DIR, "previewer.log")
+_CONF_INT_RE = re.compile(r"^[+-]?\d{1,30}$")
 
 # B4: canonical bounds and sanitizers for persisted configuration –
 # shared by _config_load, _config_save, and the settings UI widgets.
@@ -327,12 +377,9 @@ def clamp_config_int(key, value, default):
         num = int(round(value))
     elif isinstance(value, str):
         s = value.strip()
-        if not s:
+        if not _CONF_INT_RE.match(s):
             return fallback
-        try:
-            num = int(s, 10)
-        except ValueError:
-            return fallback
+        num = int(s, 10)
     else:
         return fallback
     return max(lo, min(hi, num))
@@ -419,23 +466,29 @@ def set_debug_log(on):
 
 def _debug_log_file(msg):
     # F65: timestamped append; rotates ONCE per session at the first
-    # write (cap 512 KB, keeps exactly ONE .old backup).
+    # write (cap 512 KB, keeps exactly ONE .old backup). Symlink-safe
+    # and private (0o700 dir, 0o600 log file).
     global _log_rotated
+    open_flags = (os.O_WRONLY | os.O_CREAT | os.O_APPEND
+                  | getattr(os, "O_NOFOLLOW", 0))
     try:
         if not _log_rotated:
-            os.makedirs(LOG_DIR, exist_ok=True)
-            if os.path.exists(LOG_FILE) and \
-                    os.path.getsize(LOG_FILE) > DEBUG_LOG_CAP:
-                if os.path.exists(LOG_FILE + ".old"):
-                    os.remove(LOG_FILE + ".old")
-                os.rename(LOG_FILE, LOG_FILE + ".old")
-            _log_rotated = True
-            with open(LOG_FILE, "a") as fh:
+            os.makedirs(LOG_DIR, mode=0o700, exist_ok=True)
+            try:
+                st = os.lstat(LOG_FILE)
+                if stat.S_ISREG(st.st_mode) and st.st_size > DEBUG_LOG_CAP:
+                    os.replace(LOG_FILE, LOG_FILE + ".old")
+            except OSError:
+                pass
+            fd = os.open(LOG_FILE, open_flags, 0o600)
+            with os.fdopen(fd, "a", encoding="utf-8") as fh:
                 fh.write("%s [previewer] --- session start, version %s"
                          " ---\n"
                          % (time.strftime("%Y-%m-%d %H:%M:%S"),
                             PREVIEWER_VERSION))
-        with open(LOG_FILE, "a") as fh:
+            _log_rotated = True
+        fd = os.open(LOG_FILE, open_flags, 0o600)
+        with os.fdopen(fd, "a", encoding="utf-8") as fh:
             fh.write("%s [previewer] %s\n"
                      % (time.strftime("%Y-%m-%d %H:%M:%S"), msg))
     except Exception as e:
@@ -453,9 +506,12 @@ def debug_log_cleanup():
     try:
         cutoff = time.time() - DEBUG_LOG_MAX_AGE
         for path in (LOG_FILE, LOG_FILE + ".old"):
-            if os.path.exists(path) and \
-                    os.path.getmtime(path) < cutoff:
-                os.remove(path)
+            try:
+                st = os.lstat(path)
+            except OSError:
+                continue
+            if stat.S_ISREG(st.st_mode) and st.st_mtime < cutoff:
+                os.unlink(path)
     except Exception as e:
         print("[previewer] debug log cleanup: suppressed: %s" % e)
 
@@ -923,5 +979,5 @@ def center_window(win, width):
         dbg("util/center_window: suppressed: %s" % e)
 
 # Version: checked at load time by the entry point (previewer.py).
-PREVIEWER_VERSION = "1.24.16"
+PREVIEWER_VERSION = "1.24.17"
 dbg("previewer_util %s loaded" % PREVIEWER_VERSION)
