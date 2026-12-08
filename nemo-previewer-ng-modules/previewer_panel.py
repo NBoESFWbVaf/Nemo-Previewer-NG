@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """
 nemo-previewer-ng
-previewer_panel.py – Version 1.24.12
+previewer_panel.py – Version 1.24.14
 
 Panel core: file-type dispatch, preview widgets and configuration;
 inherits the toolbar and renderer mixins and paints the panel
@@ -223,6 +223,8 @@ class PreviewPanel(PreviewToolbarMixin, MediaRendererMixin, DocsRendererMixin,
         self._path = None
         self._names = []
         self._playbin = None
+        self._playbin_bus = None
+        self._playbin_bus_hids = []
         self._progress_timer = 0
         self._render_width = 0
         # 0.17.0: track the column height for the image height cap
@@ -776,6 +778,13 @@ class PreviewPanel(PreviewToolbarMixin, MediaRendererMixin, DocsRendererMixin,
         self._scale_items = []
         # F38: release the info area of the last image preview.
         self._image_info_box = None
+        # B3: drop stale audio player widget references on preview switch.
+        self._btn_play = None
+        self._btn_play_img = None
+        self._btn_dplay = None
+        self._seek_scale = None
+        self._pos_label = None
+        self._audio_err_shown = False
         # likewise the PDF page pixbufs; bump the render generation
         # so running idle feed steps (R2) abort instead of painting.
         self._pdf_src = None
@@ -1558,11 +1567,7 @@ class PreviewPanel(PreviewToolbarMixin, MediaRendererMixin, DocsRendererMixin,
                     dbg("panel/_on_panel_destroy: %s cancel suppressed: %s"
                         % (mon_attr, e))
                 setattr(self, mon_attr, None)
-        if self._playbin is not None:
-            try:
-                self._playbin.get_bus().remove_signal_watch()
-            except Exception as e:
-                dbg("panel/_on_panel_destroy: suppressed: %s" % e)
+        self._destroy_playbin()
 
     # --- Aux column (F66) ---------------------------------------------------
 
@@ -2331,7 +2336,7 @@ class PreviewPanel(PreviewToolbarMixin, MediaRendererMixin, DocsRendererMixin,
             dbg("panel/_update_rec_dot: suppressed: %s" % e)
 
 
-PREVIEWER_VERSION = "1.24.12"
+PREVIEWER_VERSION = "1.24.14"
 dbg("previewer_panel %s loaded (F28/F29/F31 core: dispatch, helpers, "
     "config; renderers and toolbar as mixins)"
     % PREVIEWER_VERSION)

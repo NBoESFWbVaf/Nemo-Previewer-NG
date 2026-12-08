@@ -9,6 +9,25 @@ All notable changes to the Nemo Previewer are documented in this file. Format: [
 - Repo cleanup (user decision): the flat module copies in the repository root are gone – the seven `previewer_*.py` modules, `REFERENCE.md` and `po/de.po` live only in the subfolder `nemo-previewer-modules/`, as in the 1.0.0 release tree. The root keeps the entry point `previewer.py`, the docs and the pot file. The INSTALL copy steps now source the modules and the translation catalog from the subfolder (they had referenced root paths that the 1.0.0 tree no longer had). No code change, no version bump – the deployment layout is untouched.
 - Repo cleanup (user decision, follow-up): the two unused duplicate copies `previewer_render_select.py` and `previewer_render_util.py` in `nemo-previewer-modules/` are gone. They were byte-identical leftovers of the module-split era, imported by nothing (the code imports `previewer_select` and `previewer_util`); both were verified byte-identical to the current 1.19.3 modules immediately before deletion, so nothing newer was lost. The real modules are untouched. No code change, no version bump – the deployment layout is untouched.
 
+## \[1.24.14\] – 2026-12-08
+
+### Fixed
+
+- B3: GStreamer/audio and media playback robustness:
+  - `previewer_render_media.py` (`_media_probe_async`): guard `info.get_duration()` against `Gst.CLOCK_TIME_NONE` and implausible values (>100 years) instead of displaying bogus 584-year durations, check `sample.get_buffer() is not None` before mapping cover-art buffers, and bail early before `_mp3_bitrate_mode` or `GLib.idle_add` when the panel is destroyed or the selected path has changed.
+  - `previewer_render_media.py` (`_playbin_set_uri`, `_finish_audio`, `_player_bar`, `_set_play_icon`): handle a missing GStreamer `playbin` plugin cleanly (returning `False`, disabling player controls, and skipping progress/Dauerplay startup), always transition to `Gst.State.NULL` before changing `uri`, keep one persistent `Gtk.Image` (`_btn_play_img`) updated via `set_from_icon_name()` so Play/Pause icon toggles never produce an unshown child widget, and track bus signal handler IDs (`_playbin_bus`, `_playbin_bus_hids`).
+  - `previewer_render_media.py` (`_on_play_pause`, `_on_seek`, `_tick_player`, `_on_player_eos`, `_on_player_error`, `_ensure_progress_timer`, `_stop_playback`, `_destroy_playbin`, `_dauerplay_start`, `_on_dauerplay_toggled`): guard pending `PLAYING` state and `StateChangeReturn.FAILURE` on play/pause; clamp seek targets to `[0, duration]` while rejecting `NULL`/`VOID_PENDING`, `CLOCK_TIME_NONE`, and non-finite values and seeking with `FLUSH | KEY_UNIT`; ignore `CLOCK_TIME_NONE` and missing labels in `_tick_player`; deduplicate error hints (`_audio_err_shown`) and call `show_all()` so playback errors actually appear; wrap `GLib.source_remove` in `_stop_playback` so timer errors never skip `Gst.State.NULL`; and disconnect all bus handlers, remove the bus watch, and clear audio widget references in `_destroy_playbin`.
+  - `previewer_panel.py`: initialize `_playbin_bus`/`_playbin_bus_hids`, clear stale audio widget references and `_audio_err_shown` in `_clear_content`, and delegate full GStreamer teardown to `_destroy_playbin()` in `_on_panel_destroy`.
+
+## \[1.24.13\] – 2026-12-08
+
+### Fixed
+
+- B2: code hygiene, dead-code removal, and RPM header decoding fix:
+  - `previewer_select.py`: remove the unused `gi.require_version('Nemo', '3.0')` and `Nemo` import so the module imports cleanly without an unnecessary GIR dependency.
+  - `previewer.py`, `previewer_render_media.py`, `previewer_render_text.py`: eliminate all local `_` variable bindings that shadowed the gettext `_()` translator (`_uri_to_dir`, `_tag_number_pair`, `_mobi_header`, `_deb_control_fields`, `_rpm_data`, `_pkginfo_fields`), and remove the dead `_tar_sniff_mode` helper superseded by `_tar_open_capped`.
+  - `previewer_render_text.py` (`_rpm_section`, `_rpm_value`): validate the 16-byte RPM section header length before unpacking (raising `ValueError` instead of `struct.error` on truncated input), fix RPM header type decoding so `RPM_STRING_TYPE` (`6`) and `RPM_I18NSTRING_TYPE` (`9`) return strings while `RPM_STRING_ARRAY_TYPE` (`8`) returns a bounded string list (`min(cnt, 4096)` with `maxsplit` to avoid O(store_size) splits on malformed stores).
+
 ## \[1.24.12\] – 2026-12-08
 
 ### Fixed

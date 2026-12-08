@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """
 nemo-previewer-ng
-previewer.py – Version 1.24.12
+previewer.py – Version 1.24.14
 
 Entry point and Nemo integration: injects the preview panel into
 every Nemo window, loads the seven modules from the
@@ -55,7 +55,7 @@ from previewer_panel import PreviewPanel
 
 # PREVIEWER_VERSION must be identical in all eight modules; the entry
 # point checks loaded modules and warns about outdated copies.
-PREVIEWER_VERSION = "1.24.12"
+PREVIEWER_VERSION = "1.24.14"
 import previewer_util
 import previewer_select
 import previewer_panel
@@ -236,7 +236,7 @@ class PanelState:
 
 def _uri_to_dir(uri):
     try:
-        path, _ = GLib.filename_from_uri(uri)
+        path, _host = GLib.filename_from_uri(uri)
         return path
     except Exception:
         try:

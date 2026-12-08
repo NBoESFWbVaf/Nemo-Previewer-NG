@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """
 nemo-previewer-ng
-previewer_render_text.py – Version 1.24.12
+previewer_render_text.py – Version 1.24.14
 
 Text renderers: plain text and source code, Markdown, e-mail,
 e-books, vCards and the font waterfall preview.
@@ -2229,7 +2229,7 @@ def _mobi_header(recs):
         if pos >= 0 and len(r0) >= pos + 12:
             count = struct.unpack(">I", r0[pos + 8:pos + 12])[0]
             q = pos + 12
-            for _ in range(count):
+            for _i in range(count):
                 if q + 8 > len(r0):
                     break
                 etype, elen = struct.unpack(">II", r0[q:q + 8])
@@ -2349,17 +2349,6 @@ def _tar_strip_prefix(name):
     return s.lstrip("/")
 
 
-# → REF TXT-DOC-27
-def _tar_sniff_mode(data, stream=False):
-    if data[:2] == b"\x1f\x8b":
-        return "r|gz" if stream else "r:gz"
-    if data[:6] == b"\xfd7zXZ\x00":
-        return "r|xz" if stream else "r:xz"
-    if data[:4] == b"\x28\xb5\x2f\xfd":
-        return None
-    return "r|" if stream else "r:"
-
-
 def _tar_read_member_capped(tf, member, limit):
     # S5: only extract regular files within limit bytes; prevents
     # NoneType crashes on symlinks/dirs and OOM on tar bombs.
@@ -2406,7 +2395,7 @@ def _deb_control_fields(raw):
                 txt = line.strip()
                 fields[cur] += "\n" + ("\n" if txt == "." else txt)
         elif ":" in line:
-            key, _, val = line.partition(":")
+            key, _sep, val = line.partition(":")
             cur = key.strip()
             if cur:
                 fields.setdefault(cur, val.strip())
@@ -2565,7 +2554,7 @@ def _deb_data(path):
 
 # → REF TXT-DOC-34
 def _rpm_section(data, pos):
-    if data[pos:pos + 3] != b"\x8e\xad\xe8":
+    if pos + 16 > len(data) or data[pos:pos + 3] != b"\x8e\xad\xe8":
         raise ValueError(_("RPM header magic missing at offset %d") % pos)
     n, size = struct.unpack(">II", data[pos + 8:pos + 16])
     i0 = pos + 16
@@ -2583,12 +2572,13 @@ def _rpm_value(index, store, tag):
         if t != tag or off >= len(store):
             continue
         chunk = store[off:]
-        if typ in (7, 9):
+        # RPM header types: 6 = STRING, 8 = STRING_ARRAY, 9 = I18NSTRING,
+        # 4 = INT32. Bounded maxsplit prevents O(store_size) splits.
+        if typ in (6, 9):
             return chunk.split(b"\x00", 1)[0].decode("utf-8", "replace")
-        if typ == 6:
-            parts = chunk.split(b"\x00")
-            if cnt and 0 < cnt <= len(parts):
-                parts = parts[:cnt]
+        if typ == 8:
+            cap = min(cnt, 4096) if cnt and cnt > 0 else 4096
+            parts = chunk.split(b"\x00", cap)[:cap]
             out = [p.decode("utf-8", "replace") for p in parts if p]
             return out or None
         if typ == 4 and off + 4 <= len(store):
@@ -2632,12 +2622,12 @@ def _rpm_data(path):
         data = fh.read(_PKG_HEADER_CAP)
     if len(data) < 96 or data[0:4] != b"\xed\xab\xee\xdb":
         raise ValueError("not an RPM (lead magic missing)")
-    _, _, end = _rpm_section(data, 96)
+    _sig_idx, _sig_store, end = _rpm_section(data, 96)
     pos = end + (-end) % 8
     try:
-        index, store, _ = _rpm_section(data, pos)
+        index, store, _end = _rpm_section(data, pos)
     except ValueError:
-        index, store, _ = _rpm_section(data, end + (-end) % 16)
+        index, store, _end = _rpm_section(data, end + (-end) % 16)
     return _rpm_rows(index, store), None
 
 
@@ -2649,7 +2639,7 @@ def _pkginfo_fields(raw):
     for line in raw.decode("utf-8", "replace").splitlines():
         if "=" not in line:
             continue
-        key, _, val = line.partition("=")
+        key, _sep, val = line.partition("=")
         key, val = key.strip(), val.strip()
         if not key or not val:
             continue
@@ -5606,7 +5596,7 @@ class TextRendererMixin:
         return False
 
 
-PREVIEWER_VERSION = "1.24.12"
+PREVIEWER_VERSION = "1.24.14"
 dbg("previewer_render_text %s loaded (F31: text/markdown/EML/e-book/font; "
     "F7: vCard contact card; F44: syntax highlighting via source_path; "
     "F8: CSV table; F6: SQLite overview; F52: ICS events; "

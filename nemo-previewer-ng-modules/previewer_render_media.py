@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """
 nemo-previewer-ng
-previewer_render_media.py – Version 1.24.12
+previewer_render_media.py – Version 1.24.14
 
 Media renderers: images and SVG (EXIF-aware), audio with player
 and seek bar, video info tiles.
@@ -1055,9 +1055,14 @@ class MediaRendererMixin:
 
         def work():
             tags, duration, image_bytes = {}, -1, None
+            clock_none = getattr(Gst, "CLOCK_TIME_NONE", (1 << 64) - 1)
+            max_dur_ns = 100 * 365 * 86400 * Gst.SECOND
             try:
                 info = probe(uri)
-                duration = info.get_duration() // Gst.SECOND
+                raw_dur = info.get_duration()
+                if (isinstance(raw_dur, int) and 0 <= raw_dur < clock_none
+                        and raw_dur <= max_dur_ns):
+                    duration = raw_dur // Gst.SECOND
                 taglist = info.get_tags()
                 if taglist:
                     for key, gst_tag in (("title", Gst.TAG_TITLE),
@@ -1108,11 +1113,12 @@ class MediaRendererMixin:
                         ok, sample = taglist.get_sample(gst_tag)
                         if ok and sample:
                             buf = sample.get_buffer()
-                            # 0.9.2: byte cap – embedded covers can
-                            # be arbitrarily large otherwise.
-                            image_bytes = buf.extract_dup(
-                                0, min(buf.get_size(), _MEDIA_IMAGE_CAP))
-                            break
+                            if buf is not None:
+                                # 0.9.2: byte cap – embedded covers can
+                                # be arbitrarily large otherwise.
+                                image_bytes = buf.extract_dup(
+                                    0, min(buf.get_size(), _MEDIA_IMAGE_CAP))
+                                break
                 # F76: bitrate of the first audio stream (bps);
                 # MP3 files also get their CBR/VBR mode scanned.
                 try:
@@ -1121,11 +1127,15 @@ class MediaRendererMixin:
                         tags["bitrate"] = streams[0].get_bitrate()
                 except Exception as e:
                     dbg("Audio bitrate unavailable: %s" % e)
+                if getattr(self, "_destroyed", False) or self._path != path:
+                    return
                 if not video and path.lower().endswith(".mp3"):
                     tags["mp3_mode"], tags["mp3_bitrate"] = (
                         _mp3_bitrate_mode(path))
             except Exception as e:
                 dbg("Discoverer error: %s" % e)
+            if getattr(self, "_destroyed", False) or self._path != path:
+                return
             GLib.idle_add(self._media_probe_done, path, uri, finish,
                           tags, duration, image_bytes)
 
@@ -1261,7 +1271,7 @@ class MediaRendererMixin:
             try:
                 ok, val = taglist.get_string(num_tag)
                 if ok and val:
-                    head, _, tail = val.strip().partition("/")
+                    head, _sep, tail = val.strip().partition("/")
                     num = int(head)
             except Exception:
                 num = None
@@ -1357,14 +1367,16 @@ class MediaRendererMixin:
         self._content.pack_start(scroll, False, False, 0)
 
         # --- Play bar (F33: between cover and information) ---
-        self._playbin_set_uri(uri)
-        self._player_bar(duration)
+        self._audio_err_shown = False
+        has_player = self._playbin_set_uri(uri)
+        self._player_bar(duration, playable=has_player)
         # F79: Dauerplay – auto-start when the toggle is on, and
         # watch the file so deleting it advances to the next one.
-        self._audio_path = path
-        if self._dauerplay:
+        self._audio_path = path if has_player else None
+        if has_player and self._dauerplay:
             self._dauerplay_start()
-        self._dauerplay_watch(path)
+        if has_player:
+            self._dauerplay_watch(path)
 
         def _num_row(label, num, total):
             # F33: "x of y" – the total count first, else just the number.
@@ -1431,16 +1443,68 @@ class MediaRendererMixin:
 
     # → REF MED-DOC-31
     def _playbin_set_uri(self, uri):
+        # B3: guard against missing GStreamer playbin plugin, always
+        # return playbin to NULL before switching URI, and retain bus
+        # handler IDs for clean teardown on panel destroy.
         if self._playbin is None:
-            self._playbin = Gst.ElementFactory.make("playbin", "previewer-playbin")
-            bus = self._playbin.get_bus()
-            bus.add_signal_watch()
-            bus.connect("message::eos", self._on_player_eos)
-            bus.connect("message::error", self._on_player_error)
-        self._playbin.set_property("uri", uri)
+            try:
+                pb = Gst.ElementFactory.make("playbin", "previewer-playbin")
+            except Exception as e:
+                dbg("media/_playbin_set_uri: make failed: %s" % e)
+                pb = None
+            if pb is None:
+                dbg("media/_playbin_set_uri: GStreamer playbin unavailable")
+                return False
+            self._playbin = pb
+            self._playbin_bus = None
+            self._playbin_bus_hids = []
+            try:
+                bus = pb.get_bus()
+                if bus is not None:
+                    bus.add_signal_watch()
+                    self._playbin_bus = bus
+                    self._playbin_bus_hids = [
+                        bus.connect("message::eos", self._on_player_eos),
+                        bus.connect("message::error", self._on_player_error),
+                    ]
+            except Exception as e:
+                dbg("media/_playbin_set_uri: bus setup suppressed: %s" % e)
+        try:
+            self._playbin.set_state(Gst.State.NULL)
+            self._playbin.set_property("uri", uri)
+            return True
+        except Exception as e:
+            dbg("media/_playbin_set_uri: set_property failed: %s" % e)
+            return False
+
+    def _set_play_icon(self, playing):
+        # B3: mutate ONE persistent Gtk.Image instead of replacing the
+        # child widget (avoids B36 hidden-image bug inside shown buttons).
+        icon = ("media-playback-pause-symbolic" if playing
+                else "media-playback-start-symbolic")
+        tip = _("Pause") if playing else _("Play")
+        img = getattr(self, "_btn_play_img", None)
+        btn = getattr(self, "_btn_play", None)
+        if img is not None:
+            try:
+                img.set_from_icon_name(icon, Gtk.IconSize.BUTTON)
+            except Exception as e:
+                dbg("media/_set_play_icon: suppressed: %s" % e)
+        elif btn is not None:
+            try:
+                new_img = Gtk.Image.new_from_icon_name(icon, Gtk.IconSize.BUTTON)
+                new_img.show()
+                btn.set_image(new_img)
+            except Exception as e:
+                dbg("media/_set_play_icon: fallback suppressed: %s" % e)
+        if btn is not None:
+            try:
+                btn.set_tooltip_text(tip)
+            except Exception as e:
+                dbg("media/_set_play_icon: tooltip suppressed: %s" % e)
 
     # → REF MED-DOC-32
-    def _player_bar(self, duration):
+    def _player_bar(self, duration, playable=True):
         player_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
         # F79: Dauerplay toggle LEFT of the play button – while it
         # is on, every selected audio file starts by itself and a
@@ -1457,22 +1521,30 @@ class MediaRendererMixin:
         self._btn_dplay.set_active(self._dauerplay)
         self._btn_dplay.connect("toggled", self._on_dauerplay_toggled)
         self._btn_dplay.set_tooltip_text(_("Auto-play files on selection"))
+        self._btn_dplay.set_sensitive(playable)
         player_box.pack_start(self._btn_dplay, False, False, 0)
-        self._btn_play = Gtk.Button.new_from_icon_name(
+        # B3: keep ONE persistent Gtk.Image on _btn_play so toggling
+        # Play/Pause never leaves a newly-inserted child hidden.
+        self._btn_play = Gtk.Button()
+        self._btn_play_img = Gtk.Image.new_from_icon_name(
             "media-playback-start-symbolic", Gtk.IconSize.BUTTON)
+        self._btn_play.set_image(self._btn_play_img)
         self._btn_play.connect("clicked", self._on_play_pause)
         # F72: the icon-only control needs a name for assistive
         # technology – the tooltip follows the play state.
         self._btn_play.set_tooltip_text(_("Play"))
+        self._btn_play.set_sensitive(playable)
         player_box.pack_start(self._btn_play, False, False, 0)
 
+        safe_dur = duration if isinstance(duration, (int, float)) and duration > 0 else 1
         self._seek_scale = Gtk.Scale.new_with_range(
-            Gtk.Orientation.HORIZONTAL, 0, max(duration, 1), 1)
+            Gtk.Orientation.HORIZONTAL, 0, max(safe_dur, 1), 1)
         self._seek_scale.set_value(0)
         self._seek_scale.set_draw_value(False)
         self._seek_scale.set_hexpand(True)
         # F72: nameless for screen readers without this.
         self._seek_scale.set_tooltip_text(_("Seek position"))
+        self._seek_scale.set_sensitive(playable)
         self._seek_scale.connect("change-value", self._on_seek)
         # While the user drags the slider, the timer must not push
         # it back (it would jump away under the hand).
@@ -1488,10 +1560,13 @@ class MediaRendererMixin:
         player_box.set_margin_bottom(6)
         self._content.pack_start(player_box, False, False, 0)
 
-        self._ensure_progress_timer()
+        if playable:
+            self._ensure_progress_timer()
 
     # → REF MED-DOC-33
     def _on_player_eos(self, bus, msg):
+        if getattr(self, "_destroyed", False) or self._playbin is None:
+            return
         try:
             # F79/1.7.0: while Dauerplay is on, the end of a song
             # hands over to the next audio file (same advance path
@@ -1501,39 +1576,49 @@ class MediaRendererMixin:
                     and self._audio_path == getattr(self, "_path", None)):
                 GLib.idle_add(self._dauerplay_advance, self._audio_path)
                 return
-            self._playbin.seek_simple(Gst.Format.TIME, Gst.SeekFlags.FLUSH, 0)
+            self._playbin.seek_simple(
+                Gst.Format.TIME,
+                Gst.SeekFlags.FLUSH | Gst.SeekFlags.KEY_UNIT, 0)
             self._playbin.set_state(Gst.State.PAUSED)
-            if getattr(self, "_btn_play", None):
-                self._btn_play.set_image(Gtk.Image.new_from_icon_name(
-                    "media-playback-start-symbolic", Gtk.IconSize.BUTTON))
-                self._btn_play.set_tooltip_text(_("Play"))
-            if getattr(self, "_pos_label", None):
+            self._set_play_icon(False)
+            if getattr(self, "_pos_label", None) is not None:
                 self._pos_label.set_text("0:00")
-            if getattr(self, "_seek_scale", None):
+            if getattr(self, "_seek_scale", None) is not None:
                 self._seek_scale.set_value(0)
         except Exception as e:
             dbg("media/_on_player_eos: suppressed: %s" % e)
 
     # → REF MED-DOC-34
     def _on_player_error(self, bus, msg):
+        if getattr(self, "_destroyed", False) or self._playbin is None:
+            return
         try:
             err, detail = msg.parse_error()
             dbg("Playback error: %s (%s)" % (err, detail))
         except Exception:
             err = "unknown playback error"
         try:
+            if self._progress_timer:
+                try:
+                    GLib.source_remove(self._progress_timer)
+                except Exception:
+                    pass
+                self._progress_timer = 0
             self._playbin.set_state(Gst.State.NULL)
-            if getattr(self, "_btn_play", None):
-                self._btn_play.set_image(Gtk.Image.new_from_icon_name(
-                    "media-playback-start-symbolic", Gtk.IconSize.BUTTON))
-                self._btn_play.set_tooltip_text(_("Play"))
-            pack_hint(self._content, _("Playback error – view the file via the "
-                       "open button in another application."))
+            self._set_play_icon(False)
+            if not getattr(self, "_audio_err_shown", False):
+                self._audio_err_shown = True
+                pack_hint(self._content, _(
+                    "Playback error – view the file via the "
+                    "open button in another application."))
+                self._content.show_all()
         except Exception as e:
             dbg("media/_on_player_error: suppressed: %s" % e)
 
     # → REF MED-DOC-35
     def _ensure_progress_timer(self):
+        if getattr(self, "_destroyed", False):
+            return
         if not self._progress_timer:
             self._progress_timer = GLib.timeout_add(400, self._tick_player)
 
@@ -1592,33 +1677,47 @@ class MediaRendererMixin:
     # --- Audio player logic ---------------------------------------------------
 
     def _on_play_pause(self, *a):
-        if self._playbin is None:
+        if getattr(self, "_destroyed", False) or self._playbin is None:
             return
-        ok, state, pending = self._playbin.get_state(0)
-        if state == Gst.State.PLAYING:
-            self._playbin.set_state(Gst.State.PAUSED)
-            self._btn_play.set_image(Gtk.Image.new_from_icon_name(
-                "media-playback-start-symbolic", Gtk.IconSize.BUTTON))
-            self._btn_play.set_tooltip_text(_("Play"))
-        else:
-            self._playbin.set_state(Gst.State.PLAYING)
-            self._btn_play.set_image(Gtk.Image.new_from_icon_name(
-                "media-playback-pause-symbolic", Gtk.IconSize.BUTTON))
-            self._btn_play.set_tooltip_text(_("Pause"))
-            # B3: the timer only runs while playback exists – after
-            # pause/stop it is cleared; recreate it here if gone.
-            self._ensure_progress_timer()
+        try:
+            ok, state, pending = self._playbin.get_state(0)
+            if (state == Gst.State.PLAYING
+                    or pending == Gst.State.PLAYING):
+                self._playbin.set_state(Gst.State.PAUSED)
+                self._set_play_icon(False)
+            else:
+                ret = self._playbin.set_state(Gst.State.PLAYING)
+                if ret == Gst.StateChangeReturn.FAILURE:
+                    dbg("media/_on_play_pause: set_state(PLAYING) failed")
+                    self._set_play_icon(False)
+                    return
+                self._set_play_icon(True)
+                # B3: the timer only runs while playback exists – after
+                # pause/stop it is cleared; recreate it here if gone.
+                self._ensure_progress_timer()
+        except Exception as e:
+            dbg("media/_on_play_pause: suppressed: %s" % e)
 
     def _on_seek(self, scale, scroll_type, value):
-        if self._playbin is None:
+        if getattr(self, "_destroyed", False) or self._playbin is None:
             return False
         try:
+            clock_none = getattr(Gst, "CLOCK_TIME_NONE", (1 << 64) - 1)
+            ok_st, state, pending = self._playbin.get_state(0)
+            if state == Gst.State.NULL and pending == Gst.State.VOID_PENDING:
+                return False
             ok, dur = self._playbin.query_duration(Gst.Format.TIME)
-            if ok and dur > 0:
+            if ok and 0 < dur < clock_none:
+                val_f = float(value)
+                if not math.isfinite(val_f):
+                    return False
+                upper = max(float(scale.get_adjustment().get_upper()), 1.0)
+                frac = max(0.0, min(1.0, val_f / upper))
+                target_ns = max(0, min(int(dur), int(frac * dur)))
                 self._playbin.seek_simple(
-                    Gst.Format.TIME, Gst.SeekFlags.FLUSH,
-                    int(value / max(scale.get_adjustment().get_upper(), 1)
-                        * dur))
+                    Gst.Format.TIME,
+                    Gst.SeekFlags.FLUSH | Gst.SeekFlags.KEY_UNIT,
+                    target_ns)
         except Exception as e:
             dbg("media/_on_seek: suppressed: %s" % e)
         return False
@@ -1636,11 +1735,14 @@ class MediaRendererMixin:
                 # _on_play_pause re-creates it on the next start.
                 self._progress_timer = 0
                 return False
+            clock_none = getattr(Gst, "CLOCK_TIME_NONE", (1 << 64) - 1)
             ok, pos = self._playbin.query_position(Gst.Format.TIME)
             ok2, dur = self._playbin.query_duration(Gst.Format.TIME)
-            if ok and pos >= 0:
-                self._pos_label.set_text(format_seconds(pos // Gst.SECOND))
-                if ok2 and dur > 0:
+            if ok and 0 <= pos < clock_none:
+                lbl = getattr(self, "_pos_label", None)
+                if lbl is not None:
+                    lbl.set_text(format_seconds(pos // Gst.SECOND))
+                if ok2 and 0 < dur < clock_none:
                     # → REF MED-SEEK-1
                     self._ensure_seek_range(dur)
                     self._update_seek_pos(pos)
@@ -1688,8 +1790,13 @@ class MediaRendererMixin:
         # F79: the deletion monitor of the old file goes with it –
         # the new render re-arms it in _finish_audio.
         self._dauerplay_watch(None)
+        self._audio_path = None
+        self._audio_err_shown = False
         if self._progress_timer:
-            GLib.source_remove(self._progress_timer)
+            try:
+                GLib.source_remove(self._progress_timer)
+            except Exception as e:
+                dbg("media/_stop_playback: timer suppressed: %s" % e)
             self._progress_timer = 0
         if self._playbin is not None:
             try:
@@ -1697,12 +1804,43 @@ class MediaRendererMixin:
             except Exception as e:
                 dbg("media/_stop_playback: suppressed: %s" % e)
 
+    def _destroy_playbin(self):
+        # B3: full teardown on panel destroy – disconnect bus signal
+        # handlers, remove signal watch, NULL and release playbin so
+        # GStreamer holds no bound-method reference to the dead panel.
+        self._stop_playback()
+        bus = getattr(self, "_playbin_bus", None)
+        if bus is None and self._playbin is not None:
+            try:
+                bus = self._playbin.get_bus()
+            except Exception:
+                bus = None
+        if bus is not None:
+            for hid in getattr(self, "_playbin_bus_hids", ()):
+                try:
+                    if bus.handler_is_connected(hid):
+                        bus.disconnect(hid)
+                except Exception as e:
+                    dbg("media/_destroy_playbin: disconnect suppressed: %s" % e)
+            try:
+                bus.remove_signal_watch()
+            except Exception as e:
+                dbg("media/_destroy_playbin: watch suppressed: %s" % e)
+        self._playbin_bus = None
+        self._playbin_bus_hids = []
+        self._playbin = None
+        self._btn_play = None
+        self._btn_play_img = None
+        self._btn_dplay = None
+        self._seek_scale = None
+        self._pos_label = None
+
     # → REF MED-DAUERPLAY-1
     def _dauerplay_start(self):
         # F79: auto-start the just-rendered audio file – the toggle
         # wins, no manual Play click needed. _on_play_pause toggles
         # by state, and after _stop_playback the state is NULL.
-        if self._playbin is None:
+        if getattr(self, "_destroyed", False) or self._playbin is None:
             return
         try:
             ok, state, pending = self._playbin.get_state(0)
@@ -1894,6 +2032,8 @@ class MediaRendererMixin:
         # button is rebuilt per audio preview). Switching it on
         # while an audio file is open starts it right away; for
         # non-audio previews nothing starts (no stale playbin).
+        if getattr(self, "_destroyed", False):
+            return
         self._dauerplay = btn.get_active()
         dbg("media/dauerplay: %s" % self._dauerplay)
         if not self._dauerplay:
@@ -2005,7 +2145,7 @@ class MediaRendererMixin:
         return btn
 
 
-PREVIEWER_VERSION = "1.24.12"
+PREVIEWER_VERSION = "1.24.14"
 dbg("previewer_render_media %s loaded (F31: image/SVG/audio/video "
     "renderer; F79: Dauerplay toggle; R9/B7 discipline and caps stay)"
     % PREVIEWER_VERSION)
