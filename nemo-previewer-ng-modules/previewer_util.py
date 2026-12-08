@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """
 nemo-previewer-ng
-previewer_util.py – Version 1.24.18
+previewer_util.py – Version 1.24.19
 
 Shared helpers and constants: logging and diagnostics, step
 trace, type helpers, pixbuf and byte-reading helpers.
@@ -328,6 +328,11 @@ DEFAULT_PREVIEW_MAX_WIDTH = 700    # preview column default max width (px; 0 = u
 POLL_MS = 500              # selection polling timer (safety net)
 MAX_TEXT_BYTES = 256 * 1024
 MAX_TEXT_LINES = 2000
+# P2: per-line display cap and GtkSourceView highlighting thresholds so
+# minified 256 KB single-line files never stall Pango or regex lexing.
+MAX_TEXT_LINE_CHARS = 4096
+SYNTAX_MAX_CHARS = 128 * 1024
+SYNTAX_MAX_LINE_CHARS = 2048
 MAX_IMAGE_HEIGHT = 1600
 # P1: directory and file-size scanning limits (prevent UI freezes on
 # huge folders or slow network mounts).
@@ -769,6 +774,55 @@ def scan_folder_bounded(path, show_hidden=True,
     return rows, total, hidden, visible_total, truncated
 
 
+def read_text_bounded(path, max_bytes=MAX_TEXT_BYTES,
+                      max_lines=MAX_TEXT_LINES, max_line_chars=0):
+    # P2: TOCTOU-free non-blocking regular-file read with exact byte
+    # truncation detection, bounded split(maxsplit=max_lines) and
+    # optional per-line length cap against minified single-line stalls.
+    max_bytes = max(1, int(max_bytes))
+    max_lines = max(1, int(max_lines))
+    max_line_chars = max(0, int(max_line_chars))
+    open_flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0)
+    fd = os.open(path, open_flags)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError("not a regular file")
+        with os.fdopen(fd, "rb") as fh:
+            fd = -1
+            data = fh.read(max_bytes + 1)
+    finally:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+    truncated = len(data) > max_bytes
+    if truncated:
+        data = data[:max_bytes]
+    text = data.decode("utf-8", "replace")
+    if "\x00" in text:
+        text = text.replace("\x00", "\ufffd")
+    parts = text.split("\n", max_lines)
+    if len(parts) > max_lines:
+        tail = parts[max_lines]
+        parts = parts[:max_lines]
+        if tail != "":
+            truncated = True
+    if max_line_chars > 0 and len(text) > max_line_chars:
+        trimmed = False
+        for i, line in enumerate(parts):
+            if len(line) > max_line_chars:
+                parts[i] = line[:max_line_chars] + " \u2026"
+                trimmed = True
+        if trimmed:
+            truncated = True
+            return "\n".join(parts), truncated
+    if len(parts) == 1 and not truncated:
+        return text, False
+    return "\n".join(parts), truncated
+
+
 # --- Shared base helpers (F31: formerly in previewer_panel.py) ---
 
 # → REF UT-DOC-7
@@ -1057,16 +1111,47 @@ def build_text_view(view, text, font, markup, spacing=0):
     view.set_top_margin(8)
     view.set_bottom_margin(8)
     buf = view.get_buffer()
-    if markup is not None:
-        buf.insert_markup(buf.get_end_iter(), markup, -1)
-    else:
-        buf.set_text(text)
-    # F25: extra line spacing – ONE TextTag over the whole buffer,
-    # reapplied on every rebuild; the clipboard stays untouched.
-    if spacing:
-        tag = buf.create_tag("previewer-line-spacing",
-                             pixels_above_lines=int(spacing))
-        buf.apply_tag(tag, buf.get_start_iter(), buf.get_end_iter())
+    # P2: read-only previews need no undo stack or bracket-matching
+    # scans; bulk-inserting inside a non-undoable action saves memory
+    # and avoids extra signal churn on GtkSource.Buffer.
+    set_undo = getattr(buf, "set_max_undo_levels", None)
+    if callable(set_undo):
+        try:
+            set_undo(0)
+        except Exception:
+            pass
+    set_brackets = getattr(buf, "set_highlight_matching_brackets", None)
+    if callable(set_brackets):
+        try:
+            set_brackets(False)
+        except Exception:
+            pass
+    begin_no_undo = getattr(buf, "begin_not_undoable_action", None)
+    end_no_undo = getattr(buf, "end_not_undoable_action", None)
+    in_no_undo = False
+    if callable(begin_no_undo) and callable(end_no_undo):
+        try:
+            begin_no_undo()
+            in_no_undo = True
+        except Exception:
+            in_no_undo = False
+    try:
+        if markup is not None:
+            buf.insert_markup(buf.get_end_iter(), markup, -1)
+        else:
+            buf.set_text(text)
+        # F25: extra line spacing – ONE TextTag over the whole buffer,
+        # reapplied on every rebuild; the clipboard stays untouched.
+        if spacing:
+            tag = buf.create_tag("previewer-line-spacing",
+                                 pixels_above_lines=int(spacing))
+            buf.apply_tag(tag, buf.get_start_iter(), buf.get_end_iter())
+    finally:
+        if in_no_undo:
+            try:
+                end_no_undo()
+            except Exception:
+                pass
     scroll = Gtk.ScrolledWindow()
     scroll.set_policy(Gtk.PolicyType.AUTOMATIC, Gtk.PolicyType.AUTOMATIC)
     scroll.set_shadow_type(Gtk.ShadowType.IN)
@@ -1100,5 +1185,5 @@ def center_window(win, width):
         dbg("util/center_window: suppressed: %s" % e)
 
 # Version: checked at load time by the entry point (previewer.py).
-PREVIEWER_VERSION = "1.24.18"
+PREVIEWER_VERSION = "1.24.19"
 dbg("previewer_util %s loaded" % PREVIEWER_VERSION)

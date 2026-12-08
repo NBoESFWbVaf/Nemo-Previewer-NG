@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """
 nemo-previewer-ng
-previewer_render_text.py – Version 1.24.18
+previewer_render_text.py – Version 1.24.19
 
 Text renderers: plain text and source code, Markdown, e-mail,
 e-books, vCards and the font waterfall preview.
@@ -51,7 +51,8 @@ if _HERE not in sys.path:
 from previewer_util import (
     _,
     dbg,
-    MAX_TEXT_BYTES, MAX_TEXT_LINES, MAX_IMAGE_HEIGHT,
+    MAX_TEXT_BYTES, MAX_TEXT_LINE_CHARS, MAX_IMAGE_HEIGHT,
+    read_text_bounded,
     pick_icon, human_size,
     _zf_read_capped, _pixbuf_from_bytes,
     _xml_dtd_rejected,
@@ -185,25 +186,56 @@ _MD_TABLE_MIN = 4      # minimum width per column
 _MD_TABLE_FIT = 24    # columns up to here preferably stay unwrapped
 
 
+# P2: precompiled Markdown inline regexes (linear link URL pattern –
+# zero nested-quantifier backtracking) with fast char guards.
+_MD_RE_BS = re.compile(r"\\(\W)")
+_MD_RE_BI_STAR = re.compile(r"\*\*\*(.+?)\*\*\*")
+_MD_RE_BI_UND = re.compile(r"___(.+?)___")
+_MD_RE_B_STAR = re.compile(r"\*\*(.+?)\*\*")
+_MD_RE_B_UND = re.compile(r"__(.+?)__")
+_MD_RE_I_STAR = re.compile(r"(?<!\w)\*([^*\n]+?)\*(?!\w)")
+_MD_RE_I_UND = re.compile(r"(?<!\w)_([^_\n]+?)_(?!\w)")
+_MD_RE_STRIKE = re.compile(r"~~(.+?)~~")
+_MD_RE_CODE = re.compile(r"`([^`]+?)`")
+_MD_RE_IMG = re.compile(
+    r"!\[([^\]]*)\]\(([^()\s]+(?:\([^()\s]*\)[^()\s]*)*)\)")
+_MD_RE_LINK = re.compile(
+    r"\[([^\]]+)\]\(([^()\s]+(?:\([^()\s]*\)[^()\s]*)*)\)")
+_MD_RE_AUTOLINK = re.compile(r"&lt;(https?://[^&\s]+)&gt;")
+
 # → REF TXT-DOC-2
 def _md_inline(t):
     # Backslash escapes first (CommonMark): \[ becomes [ – the
     # rest of this function runs on escaped text anyway.
-    t = re.sub(r"\\(\W)", r"\1", t)
-    t = re.sub(r"\*\*\*(.+?)\*\*\*", r"<b><i>\1</i></b>", t)
-    t = re.sub(r"___(.+?)___", r"<b><i>\1</i></b>", t)
-    t = re.sub(r"\*\*(.+?)\*\*", r"<b>\1</b>", t)
-    t = re.sub(r"__(.+?)__", r"<b>\1</b>", t)
-    t = re.sub(r"(?<!\w)\*([^*\n]+?)\*(?!\w)", r"<i>\1</i>", t)
-    t = re.sub(r"(?<!\w)_([^_\n]+?)_(?!\w)", r"<i>\1</i>", t)
-    t = re.sub(r"~~(.+?)~~", r"<s>\1</s>", t)
-    t = re.sub(r"`([^`]+?)`", r"<tt>\1</tt>", t)
-    t = re.sub(r"!\[([^\]]*)\]\(((?:[^()\s]|\([^()\s]*\))+)\)",
-               r"<span size='small'>[Image: \1]</span>", t)
-    t = re.sub(r"\[([^\]]+)\]\(((?:[^()\s]|\([^()\s]*\))+)\)",
-               r"\1 <span size='small' foreground='grey'>\2</span>", t)
-    t = re.sub(r"&lt;(https?://[^&\s]+)&gt;",
-               r"\1 <span size='small' foreground='grey'>[Link]</span>", t)
+    if "\\" in t:
+        t = _MD_RE_BS.sub(r"\1", t)
+    if "*" in t:
+        if "***" in t:
+            t = _MD_RE_BI_STAR.sub(r"<b><i>\1</i></b>", t)
+        if "**" in t:
+            t = _MD_RE_B_STAR.sub(r"<b>\1</b>", t)
+        if "*" in t:
+            t = _MD_RE_I_STAR.sub(r"<i>\1</i>", t)
+    if "_" in t:
+        if "___" in t:
+            t = _MD_RE_BI_UND.sub(r"<b><i>\1</i></b>", t)
+        if "__" in t:
+            t = _MD_RE_B_UND.sub(r"<b>\1</b>", t)
+        if "_" in t:
+            t = _MD_RE_I_UND.sub(r"<i>\1</i>", t)
+    if "~~" in t:
+        t = _MD_RE_STRIKE.sub(r"<s>\1</s>", t)
+    if "`" in t:
+        t = _MD_RE_CODE.sub(r"<tt>\1</tt>", t)
+    if "[" in t and "](" in t:
+        if "![" in t:
+            t = _MD_RE_IMG.sub(
+                r"<span size='small'>[Image: \1]</span>", t)
+        t = _MD_RE_LINK.sub(
+            r"\1 <span size='small' foreground='grey'>\2</span>", t)
+    if "&lt;http" in t:
+        t = _MD_RE_AUTOLINK.sub(
+            r"\1 <span size='small' foreground='grey'>[Link]</span>", t)
     return t
 
 
@@ -230,22 +262,28 @@ def _md_hr():
             + "\u2500" * 12 + "</span>")
 
 
+def _md_char_w(c):
+    if c == "\ufe0f":
+        return 0
+    o = ord(c)
+    if (0x2600 <= o <= 0x27bf or 0x2b00 <= o <= 0x2bff
+            or o >= 0x1f000):
+        return 2
+    return 1
+
+
 # → REF TXT-DOC-4
 def _md_w(s):
-    w = 0
-    for c in s:
-        o = ord(c)
-        if c == "\ufe0f":
-            continue
-        if (0x2600 <= o <= 0x27bf or 0x2b00 <= o <= 0x2bff
-                or o >= 0x1f000):
-            w += 2
-        else:
-            w += 1
-    return w
+    return sum(_md_char_w(c) for c in s)
 
 
 # → REF TXT-DOC-5
+_MD_RE_ESC_BAR = re.compile(r"\\(\|)")
+_MD_RE_SPLIT_BAR = re.compile(r"(?<!\\)\|")
+_MD_RE_PLAIN_LINK = re.compile(r"\[([^\]]+)\]\(([^()\s]+)\)")
+_MD_RE_PLAIN_MARK = re.compile(r"[*_`~]")
+
+
 def _md_split_cells(row):
     s = row.strip()
     if s.startswith("|"):
@@ -253,15 +291,15 @@ def _md_split_cells(row):
     if s.endswith("|") and not s.endswith("\\|"):
         s = s[:-1]
     # GFM: \| is an escaped bar, NOT a column separator
-    return [re.sub(r"\\(\|)", r"\1", c).strip()
-            for c in re.split(r"(?<!\\)\|", s)]
+    return [_MD_RE_ESC_BAR.sub(r"\1", c).strip()
+            for c in _MD_RE_SPLIT_BAR.split(s)]
 
 
 def _md_plain(cell):
     # Width measuring only: strip link syntax and emphasis – the
     # cell itself keeps its markup until _md_inline.
-    s = re.sub(r"\[([^\]]+)\]\(([^()\s]+)\)", r"\1 (\2)", cell)
-    return re.sub(r"[*_`~]", "", s)
+    s = _MD_RE_PLAIN_LINK.sub(r"\1 (\2)", cell) if "](" in cell else cell
+    return _MD_RE_PLAIN_MARK.sub("", s)
 
 
 # → REF TXT-DOC-6
@@ -271,29 +309,38 @@ def _md_wrap_cell(cell, w):
         return [cell]
     segs = []
     cur = ""
+    cur_w = 0
     for word in cell.split(" "):
-        if _md_w(word) > w:
+        ww = _md_w(word)
+        if ww > w:
             if cur:
                 segs.append(cur)
                 cur = ""
-            while _md_w(word) > w:
-                acc = ""
-                for ch in word:
-                    if _md_w(acc + ch) > w:
-                        break
-                    acc += ch
-                if not acc:
-                    acc = word[0]
-                segs.append(acc)
-                word = word[len(acc):]
-            cur = word
+                cur_w = 0
+            # P2: linear O(N) character-width split for long unbroken tokens.
+            acc = []
+            acc_w = 0
+            for ch in word:
+                cw = _md_char_w(ch)
+                if acc and acc_w + cw > w:
+                    segs.append("".join(acc))
+                    acc = [ch]
+                    acc_w = cw
+                else:
+                    acc.append(ch)
+                    acc_w += cw
+            if acc:
+                cur = "".join(acc)
+                cur_w = acc_w
             continue
-        if cur and _md_w(cur + " " + word) <= w:
+        if cur and cur_w + 1 + ww <= w:
             cur = cur + " " + word
+            cur_w += 1 + ww
         else:
             if cur:
                 segs.append(cur)
             cur = word
+            cur_w = ww
     if cur or not segs:
         segs.append(cur)
     return segs
@@ -822,6 +869,19 @@ def _markdown_mdit_to_pango(text):
     return "\n".join(out)
 
 
+# P2: precompiled block regexes for the legacy Markdown -> Pango parser.
+_MD_BLK_NOT_SETEXT = re.compile(r"^(#|>|`|\||[-*+]\s|\d+[\x29.]\s)")
+_MD_BLK_RULE_CHARS = re.compile(r"(?:[-=*_]\s*){3,}")
+_MD_BLK_SETEXT_EQ = re.compile(r"=+\s*")
+_MD_BLK_SETEXT_DASH = re.compile(r"-{2,}\s*")
+_MD_BLK_HR = re.compile(r"((?:-\s*){3,}|(?:\*\s*){3,}|(?:_\s*){3,})")
+_MD_BLK_ATX = re.compile(r"^(#{1,6})\s+(.*?)(?:\s+#+)?$")
+_MD_BLK_QUOTE = re.compile(r"^(>+)(.*)$")
+_MD_BLK_TASK = re.compile(r"^(\s*)([-*+])\s+\[([ xX])\]\s+(.*)$")
+_MD_BLK_UL = re.compile(r"^(\s*)([-*+])\s+(.*)$")
+_MD_BLK_OL = re.compile(r"^(\s*)(\d{1,3})([\x29.])\s+(.*)$")
+
+
 # → REF TXT-DOC-10
 def _markdown_to_pango(text):
     lines = text.split("\n")
@@ -850,89 +910,92 @@ def _markdown_to_pango(text):
         # (\x29 = hex escape for the closing paren – keeps the
         # char class out of the paren-diff balance)
         if (i + 1 < n
-                and not re.match(r"^(#|>|`|\||[-*+]\s|\d+[\x29.]\s)",
-                                 stripped)
-                and not re.fullmatch(r"(?:[-=*_]\s*){3,}", stripped)):
+                and not _MD_BLK_NOT_SETEXT.match(stripped)
+                and not _MD_BLK_RULE_CHARS.fullmatch(stripped)):
             nxt = lines[i + 1].strip()
-            if re.fullmatch(r"=+\s*", nxt):
+            if nxt.startswith("=") and _MD_BLK_SETEXT_EQ.fullmatch(nxt):
                 if out and out[-1] != "":
                     out.append("")
                 out.append(_md_heading(1, stripped))
                 i += 2
                 continue
-            if re.fullmatch(r"-{2,}\s*", nxt):
+            if nxt.startswith("-") and _MD_BLK_SETEXT_DASH.fullmatch(nxt):
                 if out and out[-1] != "":
                     out.append("")
                 out.append(_md_heading(2, stripped))
                 i += 2
                 continue
         # --- Horizontal rules (spaces allowed: - - - / * * *) ---
-        if re.fullmatch(r"((?:-\s*){3,}|(?:\*\s*){3,}|(?:_\s*){3,})",
-                        stripped):
+        if stripped[0] in ("-", "*", "_") and _MD_BLK_HR.fullmatch(stripped):
             if out and out[-1] != "":
                 out.append("")
             out.append(_md_hr())
             i += 1
             continue
         # --- ATX headings (# … ######, trailing # allowed) ---
-        m = re.match(r"^(#{1,6})\s+(.*?)(?:\s+#+)?$", stripped)
-        if m:
-            if out and out[-1] != "":
-                out.append("")
-            out.append(_md_heading(len(m.group(1)), m.group(2)))
-            i += 1
-            continue
+        if stripped[0] == "#":
+            m = _MD_BLK_ATX.match(stripped)
+            if m:
+                if out and out[-1] != "":
+                    out.append("")
+                out.append(_md_heading(len(m.group(1)), m.group(2)))
+                i += 1
+                continue
         # --- GFM tables ---
-        tbl = _md_table(lines, i)
-        if tbl is not None:
-            if out and out[-1] != "":
-                out.append("")
-            out.extend(tbl[0])
-            if tbl[1] < n and lines[tbl[1]].strip():
-                out.append("")
-            i = tbl[1]
-            continue
+        if "|" in line:
+            tbl = _md_table(lines, i)
+            if tbl is not None:
+                if out and out[-1] != "":
+                    out.append("")
+                out.extend(tbl[0])
+                if tbl[1] < n and lines[tbl[1]].strip():
+                    out.append("")
+                i = tbl[1]
+                continue
         # --- Block quotes (nestable: >, >>, > >) ---
-        m = re.match(r"^(>+)(.*)$", stripped)
-        if m:
-            depth = len(m.group(1))
-            body = m.group(2).strip()
-            while body.startswith(">"):
-                depth += 1
-                body = body[1:].lstrip()
-            out.append("    " * (depth - 1) + "<i>%s</i>"
-                       % _md_inline(_pango_escape(body)))
-            i += 1
-            continue
+        if stripped[0] == ">":
+            m = _MD_BLK_QUOTE.match(stripped)
+            if m:
+                depth = len(m.group(1))
+                body = m.group(2).strip()
+                while body.startswith(">"):
+                    depth += 1
+                    body = body[1:].lstrip()
+                out.append("    " * (depth - 1) + "<i>%s</i>"
+                           % _md_inline(_pango_escape(body)))
+                i += 1
+                continue
         # --- Task lists (GFM): - [x] done / - [ ] open ---
-        m = re.match(r"^(\s*)([-*+])\s+\[([ xX])\]\s+(.*)$", line)
-        if m:
-            lvl = len(m.group(1)) // 2
-            done = m.group(3).strip().lower() == "x"
-            body = _md_inline(_pango_escape(m.group(4)))
-            if done:
-                body = "<s>%s</s>" % body
-            out.append("    " * lvl + ("\u2611" if done else "\u2610")
-                       + " " + body)
-            i += 1
-            continue
-        # --- Unordered lists with levels ---
-        m = re.match(r"^(\s*)([-*+])\s+(.*)$", line)
-        if m:
-            lvl = len(m.group(1)) // 2
-            out.append("    " * lvl
-                       + _MD_BULLETS[lvl % len(_MD_BULLETS)] + " "
-                       + _md_inline(_pango_escape(m.group(3))))
-            i += 1
-            continue
+        if stripped[0] in ("-", "*", "+"):
+            m = _MD_BLK_TASK.match(line)
+            if m:
+                lvl = len(m.group(1)) // 2
+                done = m.group(3).strip().lower() == "x"
+                body = _md_inline(_pango_escape(m.group(4)))
+                if done:
+                    body = "<s>%s</s>" % body
+                out.append("    " * lvl + ("\u2611" if done else "\u2610")
+                           + " " + body)
+                i += 1
+                continue
+            # --- Unordered lists with levels ---
+            m = _MD_BLK_UL.match(line)
+            if m:
+                lvl = len(m.group(1)) // 2
+                out.append("    " * lvl
+                           + _MD_BULLETS[lvl % len(_MD_BULLETS)] + " "
+                           + _md_inline(_pango_escape(m.group(3))))
+                i += 1
+                continue
         # --- Ordered lists (1. / "1)") ---
-        m = re.match(r"^(\s*)(\d{1,3})([\x29.])\s+(.*)$", line)
-        if m:
-            lvl = len(m.group(1)) // 2
-            out.append("    " * lvl + m.group(2) + m.group(3) + " "
-                       + _md_inline(_pango_escape(m.group(4))))
-            i += 1
-            continue
+        if stripped[0].isdigit():
+            m = _MD_BLK_OL.match(line)
+            if m:
+                lvl = len(m.group(1)) // 2
+                out.append("    " * lvl + m.group(2) + m.group(3) + " "
+                           + _md_inline(_pango_escape(m.group(4))))
+                i += 1
+                continue
         out.append(_md_inline(_pango_escape(line)))
         i += 1
     return "\n".join(out)
@@ -1189,21 +1252,28 @@ def _md_html_extras(markup, base_dir=None):
 
     for i in range(0, len(parts), 2):
         seg = parts[i]
-        seg = re.sub(r"!\[\[([^\]|]+)\]\]", _embed, seg)
-        seg = re.sub(r"\[\[([^\]|]+)(?:\|([^\]]+))?\]\]",
-                     _md_html_wikilink, seg)
-        seg = re.sub(r"==([^=\n]+)==", r"<mark>\1</mark>", seg)
-        seg = re.sub(r"%%[\s\S]*?%%", "", seg)
-        seg = re.sub(r"(?<!~)~([^~\n]+)~(?!~)", r"<sub>\1</sub>", seg)
-        seg = re.sub(r"(?<!\^)\^([^\^\n]+)\^(?!\^)",
-                     r"<sup>\1</sup>", seg)
+        if "[[" in seg:
+            if "![[" in seg:
+                seg = _MD_HTML_EMBED_RE.sub(_embed, seg)
+            seg = _MD_HTML_WIKI_RE.sub(_md_html_wikilink, seg)
+        if "==" in seg:
+            seg = _MD_HTML_MARK_RE.sub(r"<mark>\1</mark>", seg)
+        if "%%" in seg:
+            seg = _MD_HTML_COMMENT_RE.sub("", seg)
+        if "~" in seg:
+            seg = _MD_HTML_SUB_RE.sub(r"<sub>\1</sub>", seg)
+        if "^" in seg:
+            seg = _MD_HTML_SUP_RE.sub(r"<sup>\1</sup>", seg)
         parts[i] = seg
     # S4: enforce local-path containment on ALL literal <img> tags
     # (including raw HTML wrapped in <pre> or <code>; real Markdown
     # code blocks already escape '<img' as '&lt;img').
+    joined = "".join(parts)
+    if "<img" not in joined.lower():
+        return joined
     return re.sub(
         r"(?is)<img(?=[\s/])" + _HTML_ATTRS_PAT + r">",
-        _local_img_tag, "".join(parts))
+        _local_img_tag, joined)
 
 
 # → REF TXT-DOC-110
@@ -1247,20 +1317,99 @@ def _md_html_callouts(tokens):
     return tokens
 
 
+# P2: precompiled Obsidian/Pandoc extra regexes and Pygments caches/caps.
+_MD_HTML_EMBED_RE = re.compile(r"!\[\[([^\]|]+)\]\]")
+_MD_HTML_WIKI_RE = re.compile(r"\[\[([^\]|]+)(?:\|([^\]]+))?\]\]")
+_MD_HTML_MARK_RE = re.compile(r"==([^=\n]+)==")
+_MD_HTML_COMMENT_RE = re.compile(r"%%[\s\S]*?%%")
+_MD_HTML_SUB_RE = re.compile(r"(?<!~)~([^~\n]+)~(?!~)")
+_MD_HTML_SUP_RE = re.compile(r"(?<!\^)\^([^\^\n]+)\^(?!\^)")
+
+_PYG_FORMATTERS = {}
+_PYG_LEXERS = {}
+_PYG_LEXER_CACHE_MAX = 64
+_PYG_MAX_BLOCK_CHARS = 16384
+_PYG_MAX_LINE_CHARS = 2048
+_PYG_MAX_TOTAL_CHARS = 65536
+_PYG_TIME_BUDGET = 0.25
+
+
+def _pyg_get_formatter(dark):
+    key = bool(dark)
+    fmt = _PYG_FORMATTERS.get(key)
+    if fmt is None:
+        fmt = _PygFormatter(noclasses=True,
+                            style="monokai" if key else "default")
+        _PYG_FORMATTERS[key] = fmt
+    return fmt
+
+
+def _pyg_get_lexer(lang):
+    key = (lang or "").strip().lower()
+    if not key or len(key) > 64:
+        return None
+    if key in _PYG_LEXERS:
+        return _PYG_LEXERS[key]
+    try:
+        lexer = _pyg_lexer(key, stripall=False)
+    except Exception:
+        lexer = None
+    if len(_PYG_LEXERS) >= _PYG_LEXER_CACHE_MAX:
+        _PYG_LEXERS.clear()
+    _PYG_LEXERS[key] = lexer
+    return lexer
+
+
+def _pyg_block_too_long(code):
+    if len(code) > _PYG_MAX_BLOCK_CHARS:
+        return True
+    if len(code) > _PYG_MAX_LINE_CHARS:
+        pos = 0
+        n = len(code)
+        while pos < n:
+            nl = code.find("\n", pos)
+            end = n if nl < 0 else nl
+            if end - pos > _PYG_MAX_LINE_CHARS:
+                return True
+            pos = end + 1
+    return False
+
+
 # → REF TXT-DOC-110
 def _md_html_highlight(body, dark):
-    # Fenced code with a language gets Pygments colors (inline
-    # styles, no external css); unknown languages stay as they are.
-    if not HAVE_PYGMENTS:
+    # F83/P2: fenced code with a language gets Pygments colors using
+    # cached formatters/lexers plus per-block, per-line, total-char and
+    # wall-clock caps so huge or minified fences never freeze the UI.
+    if not HAVE_PYGMENTS or "<pre><code class=\"language-" not in body:
         return body
 
+    state = {
+        "total": 0,
+        "deadline": time.monotonic() + _PYG_TIME_BUDGET,
+        "fmt": None,
+    }
+
     def _sub(m):
-        code = html.unescape(m.group(2))
+        if (state["total"] >= _PYG_MAX_TOTAL_CHARS
+                or time.monotonic() >= state["deadline"]):
+            return m.group(0)
+        raw_code = m.group(2)
+        if len(raw_code) > _PYG_MAX_BLOCK_CHARS * 6:
+            return m.group(0)
+        code = html.unescape(raw_code)
+        if _pyg_block_too_long(code):
+            return m.group(0)
+        if state["total"] + len(code) > _PYG_MAX_TOTAL_CHARS:
+            return m.group(0)
+        lexer = _pyg_get_lexer(m.group(1))
+        if lexer is None:
+            return m.group(0)
         try:
-            lexer = _pyg_lexer(m.group(1), stripall=False)
-            fmt = _PygFormatter(noclasses=True,
-                                style="monokai" if dark
-                                else "default")
+            fmt = state["fmt"]
+            if fmt is None:
+                fmt = _pyg_get_formatter(dark)
+                state["fmt"] = fmt
+            state["total"] += len(code)
             return _pyg_highlight(code, lexer, fmt)
         except Exception as e:
             dbg("text/_md_html_highlight: suppressed: %s" % e)
@@ -3967,20 +4116,13 @@ class TextRendererMixin:
     # was previously duplicated ~five times; capped file reading twice. ---
 
     # → REF TXT-DOC-66
-    def _read_text_file(self, path):
-        with open(path, "rb") as fh:
-            data = fh.read(MAX_TEXT_BYTES)
-        text = data.decode("utf-8", "replace")
-        truncated = len(data) == MAX_TEXT_BYTES
-        lines = text.split("\n")
-        if len(lines) > MAX_TEXT_LINES:
-            text = "\n".join(lines[:MAX_TEXT_LINES])
-            truncated = True
-        return text, truncated
+    def _read_text_file(self, path, max_line_chars=0):
+        return read_text_bounded(path, max_line_chars=max_line_chars)
 
     def _render_text(self, path):
         try:
-            text, truncated = self._read_text_file(path)
+            text, truncated = self._read_text_file(
+                path, max_line_chars=MAX_TEXT_LINE_CHARS)
         except Exception as e:
             self._hint(_("Could not read the file: %s") % e)
             return
@@ -5614,7 +5756,7 @@ class TextRendererMixin:
         return False
 
 
-PREVIEWER_VERSION = "1.24.18"
+PREVIEWER_VERSION = "1.24.19"
 dbg("previewer_render_text %s loaded (F31: text/markdown/EML/e-book/font; "
     "F7: vCard contact card; F44: syntax highlighting via source_path; "
     "F8: CSV table; F6: SQLite overview; F52: ICS events; "

@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """
 nemo-previewer-ng
-previewer_panel.py – Version 1.24.18
+previewer_panel.py – Version 1.24.19
 
 Panel core: file-type dispatch, preview widgets and configuration;
 inherits the toolbar and renderer mixins and paints the panel
@@ -50,6 +50,8 @@ from previewer_util import (
     query_file_info,
     scan_folder_bounded,
     FOLDER_ROW_CAP,
+    SYNTAX_MAX_CHARS,
+    SYNTAX_MAX_LINE_CHARS,
     pick_icon,
     human_size,
     pack_hint,
@@ -83,6 +85,8 @@ except Exception as e:
 # K11: one-shot flag – the undershoot CSS goes to the screen
 # ONCE per process, not once per Nemo window.
 _K11_STATE = {"screen_css": False}
+# P2: cached GtkSource style scheme IDs (invariant per process).
+_SOURCE_SCHEME_IDS = None
 
 # F47: the MIME database types .theme and backup endings as
 # x-theme/x-trash, not text – whitelisted; binary .swp stays out.
@@ -1314,7 +1318,7 @@ class PreviewPanel(PreviewToolbarMixin, MediaRendererMixin, DocsRendererMixin,
         return 600
 
     # → REF PAN-DOC-18
-    def _source_language(self, path):
+    def _source_language(self, path, text=None):
         try:
             lang = GtkSource.LanguageManager.get_default().guess_language(
                 os.path.basename(path), None)
@@ -1322,17 +1326,23 @@ class PreviewPanel(PreviewToolbarMixin, MediaRendererMixin, DocsRendererMixin,
                 return lang
         except Exception as e:
             dbg("panel/_source_language: suppressed: %s" % e)
-        # B13: no ending hit - a shebang still names the language.
-        # Read ONE line (256-byte cap), resolve env indirection,
-        # map the interpreter basename to a GtkSource language id.
+        # B13/P2: no ending hit - a shebang still names the language.
+        # Reuse already-loaded text in memory when available (zero extra
+        # disk I/O), falling back to a 256-byte non-blocking read.
         try:
-            raw = _read_regular_head(path, 256)
-            if not raw:
-                return None
-            head = raw.split(b"\n", 1)[0]
-            if not head.startswith(b"#!"):
-                return None
-            words = head[2:].decode("utf-8", "replace").strip().split()
+            if isinstance(text, str):
+                head_str = text[:256].split("\n", 1)[0]
+                if not head_str.startswith("#!"):
+                    return None
+                words = head_str[2:].strip().split()
+            else:
+                raw = _read_regular_head(path, 256)
+                if not raw:
+                    return None
+                head = raw.split(b"\n", 1)[0]
+                if not head.startswith(b"#!"):
+                    return None
+                words = head[2:].decode("utf-8", "replace").strip().split()
             if words and os.path.basename(words[0]) == "env":
                 words = words[1:]
             lid = _SHEBANG_LANGS.get(
@@ -1352,9 +1362,12 @@ class PreviewPanel(PreviewToolbarMixin, MediaRendererMixin, DocsRendererMixin,
 
     # → REF PAN-DOC-19
     def _source_scheme(self):
+        global _SOURCE_SCHEME_IDS
         try:
             mgr = GtkSource.StyleSchemeManager.get_default()
-            ids = set(mgr.get_scheme_ids())
+            if _SOURCE_SCHEME_IDS is None:
+                _SOURCE_SCHEME_IDS = frozenset(mgr.get_scheme_ids() or ())
+            ids = _SOURCE_SCHEME_IDS
             dark = False
             try:
                 settings = Gtk.Settings.get_default()
@@ -1375,19 +1388,42 @@ class PreviewPanel(PreviewToolbarMixin, MediaRendererMixin, DocsRendererMixin,
             dbg("panel/_source_scheme: suppressed: %s" % e)
         return None
 
+    @staticmethod
+    def _text_allows_syntax(text):
+        # P2: skip GtkSourceView regex highlighting on oversized or
+        # minified (ultra-long single-line) files to prevent UI freezes.
+        if not text:
+            return True
+        if len(text) > SYNTAX_MAX_CHARS:
+            return False
+        if len(text) > SYNTAX_MAX_LINE_CHARS:
+            pos = 0
+            n = len(text)
+            while pos < n:
+                nl = text.find("\n", pos)
+                end = n if nl < 0 else nl
+                if end - pos > SYNTAX_MAX_LINE_CHARS:
+                    return False
+                pos = end + 1
+        return True
+
     # → REF PAN-DOC-20
     def _text_view(self, text, font="9", markup=None, linenumbers=False,
                    source_path=None):
-        # F44: highlight source code – only if the GtkSourceView
-        # binding exists, a language is detected AND text_syntax is on.
+        # F44/P2: highlight source code – only if GtkSourceView exists,
+        # text_syntax is on, the buffer is not oversized/minified, and
+        # a language is detected.
         view = None
+        sbuf = None
         if (source_path is not None and HAVE_GTKSOURCE
-                and self._conf_text_syntax):
-            lang = self._source_language(source_path)
+                and self._conf_text_syntax
+                and self._text_allows_syntax(text)):
+            lang = self._source_language(source_path, text=text)
             if lang is not None:
                 try:
                     view = GtkSource.View()
                     sbuf = GtkSource.Buffer()
+                    sbuf.set_highlight_syntax(False)
                     sbuf.set_language(lang)
                     sbuf.set_style_scheme(self._source_scheme())
                     view.set_buffer(sbuf)
@@ -1397,10 +1433,17 @@ class PreviewPanel(PreviewToolbarMixin, MediaRendererMixin, DocsRendererMixin,
                     dbg("Syntax highlighting unavailable (%s) – "
                         "showing plain text" % exc)
                     view = None
+                    sbuf = None
         if view is None:
             view = Gtk.TextView()
         scroll = build_text_view(view, text, font, markup,
                                   self._conf_text_line_spacing)
+        if sbuf is not None:
+            try:
+                sbuf.set_highlight_syntax(True)
+            except Exception as exc:
+                dbg("panel/_text_view: highlight enable suppressed: %s"
+                    % exc)
         if linenumbers:
             self._install_line_numbers(view, font,
                                        self._conf_text_line_spacing)
@@ -1433,19 +1476,49 @@ class PreviewPanel(PreviewToolbarMixin, MediaRendererMixin, DocsRendererMixin,
                 probe.set_font_description(fd)
         except Exception as e:
             dbg("panel/_install_line_numbers: suppressed: %s" % e)
-        # 0.16.1: get_pixel_size() instead of get_pixel_width() –
-        # the GI binding does not offer the latter.
-        pw, _ph = probe.get_pixel_size()
-        view.set_left_margin(pw + 16)
+        # 0.16.1/P2: measure digit box ONCE and right-align inside the
+        # gutter so _on_draw needs zero per-line get_pixel_size() calls.
+        gutter_w, digit_h = probe.get_pixel_size()
+        view.set_left_margin(gutter_w + 16)
+        right_aligned = False
+        try:
+            align_right = getattr(getattr(Pango, "Alignment", None),
+                                  "RIGHT", None)
+            if align_right is not None and gutter_w > 0:
+                probe.set_width(gutter_w * Pango.SCALE)
+                probe.set_alignment(align_right)
+                right_aligned = True
+        except Exception as e:
+            dbg("panel/_install_line_numbers: align suppressed: %s" % e)
 
         reported = [False]
 
         def _on_draw(view, cr):
-            # 0.16.2: report exceptions once instead of silent pass
-            # – draw fires often; the closure flag prevents log spam.
+            # 0.16.2/P2: skip non-gutter repaints via Cairo clip_extents,
+            # compute the buffer->widget Y offset once per frame, and
+            # cap iterations defensively against degenerate layouts.
             try:
+                margin = view.get_left_margin()
+                clip_y1 = clip_y2 = None
+                try:
+                    cx1, cy1, cx2, cy2 = cr.clip_extents()
+                    if cx1 > margin or cx2 <= 0 or cy2 <= cy1:
+                        return False
+                    clip_y1, clip_y2 = cy1, cy2
+                except Exception:
+                    pass
                 vis = view.get_visible_rect()
-                it, _top = view.get_line_at_y(vis.y)
+                _x0, wy0 = view.buffer_to_window_coords(
+                    Gtk.TextWindowType.WIDGET, 0, vis.y)
+                y_off = wy0 - vis.y
+                y_start = vis.y
+                y_end = vis.y + vis.height
+                if clip_y1 is not None and clip_y2 is not None:
+                    y_start = max(y_start, int(clip_y1) - 1 - y_off)
+                    y_end = min(y_end, int(clip_y2) + 1 - y_off)
+                if y_start > y_end:
+                    return False
+                it, _top = view.get_line_at_y(y_start)
                 if it is None:
                     return False
                 color = ctx.get_color(view.get_state_flags())
@@ -1454,21 +1527,28 @@ class PreviewPanel(PreviewToolbarMixin, MediaRendererMixin, DocsRendererMixin,
                 # than the text and so distinguishable.
                 cr.set_source_rgba(color.red, color.green, color.blue,
                                    color.alpha * 0.75)
-                margin = view.get_left_margin()
-                while True:
+                draw_x = margin - gutter_w - 8
+                steps = 0
+                while steps < 2500:
+                    steps += 1
                     y, h = view.get_line_yrange(it)
-                    if y > vis.y + vis.height:
+                    if y > y_end:
                         break
-                    probe.set_text(str(it.get_line() + 1))
-                    pw, ph = probe.get_pixel_size()
-                    _x, wy = view.buffer_to_window_coords(
-                        Gtk.TextWindowType.WIDGET, 0, y)
-                    # The number font is smaller – center it vertically
-                    # on the text area, below the extra line spacing.
-                    Gtk.render_layout(ctx, cr, margin - pw - 8,
-                                      wy + spacing + max(
-                                          (h - spacing - ph) // 2, 0),
-                                      probe)
+                    if y + h >= y_start:
+                        probe.set_text(str(it.get_line() + 1))
+                        if right_aligned:
+                            x_pos = draw_x
+                            ph = digit_h
+                        else:
+                            pw, ph = probe.get_pixel_size()
+                            x_pos = margin - pw - 8
+                        wy = y + y_off
+                        # The number font is smaller – center it vertically
+                        # on the text area, below the extra line spacing.
+                        Gtk.render_layout(ctx, cr, x_pos,
+                                          wy + spacing + max(
+                                              (h - spacing - ph) // 2, 0),
+                                          probe)
                     if not it.forward_line():
                         break
             except Exception as exc:
@@ -2576,7 +2656,7 @@ class PreviewPanel(PreviewToolbarMixin, MediaRendererMixin, DocsRendererMixin,
             dbg("panel/_update_rec_dot: suppressed: %s" % e)
 
 
-PREVIEWER_VERSION = "1.24.18"
+PREVIEWER_VERSION = "1.24.19"
 dbg("previewer_panel %s loaded (F28/F29/F31 core: dispatch, helpers, "
     "config; renderers and toolbar as mixins)"
     % PREVIEWER_VERSION)
