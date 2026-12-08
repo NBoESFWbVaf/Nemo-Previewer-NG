@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """
 nemo-previewer-ng
-previewer_panel.py – Version 1.24.17
+previewer_panel.py – Version 1.24.18
 
 Panel core: file-type dispatch, preview widgets and configuration;
 inherits the toolbar and renderer mixins and paints the panel
@@ -48,6 +48,8 @@ from previewer_util import (
     sanitize_font_sample_text,
     sanitize_archive_dir,
     query_file_info,
+    scan_folder_bounded,
+    FOLDER_ROW_CAP,
     pick_icon,
     human_size,
     pack_hint,
@@ -269,10 +271,29 @@ def _config_backup_corrupt(conf_file):
 
 
 # → REF PAN-DOC-1
+def _read_regular_head(path, cap):
+    # P1: TOCTOU-free non-blocking open + S_ISREG check so clicking a
+    # named pipe (FIFO) or device node can never hang the Nemo UI.
+    open_flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0)
+    fd = os.open(path, open_flags)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return None
+        with os.fdopen(fd, "rb") as fh:
+            fd = -1
+            return fh.read(cap)
+    finally:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
 def _sniff_is_text(path, probe=4096):
     try:
-        with open(path, "rb") as fh:
-            head = fh.read(probe)
+        head = _read_regular_head(path, probe)
     except Exception:
         return False
     if not head or b"\x00" in head:
@@ -291,13 +312,10 @@ def _sniff_is_text(path, probe=4096):
 
 
 def _is_sqlite(path):
-    # B11: dispatch gate – text based database files (e.g. workman.db)
-    # must fall through to the sniffer instead of dead-ending here.
+    # B11/P1: dispatch gate – text based database files (e.g. workman.db)
+    # fall through to the sniffer; non-regular files (FIFOs) never block.
     try:
-        if not os.path.isfile(path):
-            return False
-        with open(path, "rb") as fh:
-            return fh.read(16) == _SQLITE_MAGIC
+        return _read_regular_head(path, 16) == _SQLITE_MAGIC
     except Exception:
         return False
 
@@ -869,10 +887,10 @@ class PreviewPanel(PreviewToolbarMixin, MediaRendererMixin, DocsRendererMixin,
             self._path = os.path.join(dir_path, first)
         else:
             self._path = first
-        # F2: a queued debounced render never survives a new
-        # selection – heavy formats re-arm, light ones render now.
+        # F2/P1: multi-selection only shows the item count (zero I/O);
+        # single heavy files debounce, light files render immediately.
         self._cancel_pending_render()
-        if self._is_heavy(self._path):
+        if len(self._names) == 1 and self._is_heavy(self._path):
             self._pending_render_id = GLib.timeout_add(
                 _RENDER_QUIET_MS, self._on_pending_render)
         else:
@@ -900,15 +918,23 @@ class PreviewPanel(PreviewToolbarMixin, MediaRendererMixin, DocsRendererMixin,
         return False
 
     def _is_heavy(self, path):
-        # F2: heavy formats – PDF/Office parsing and GStreamer
-        # pipelines; _OFFICE_EXTS is a set, hence tuple().
+        # F2/P1: heavy formats – PDF/Office parsing and GStreamer
+        # pipelines. Pure filename/glob check (zero disk I/O) avoids a
+        # duplicate query_file_info() call before _render_inner().
         lower = path.lower()
-        if lower.endswith((".pdf",) + tuple(_OFFICE_EXTS)):
+        if lower.endswith((".pdf",) + tuple(_OFFICE_EXTS)
+                          + (".mp3", ".flac", ".ogg", ".opus",
+                             ".m4a", ".wav", ".wma", ".mp4", ".mkv",
+                             ".webm", ".avi", ".mov", ".m4v", ".ogv")):
             return True
-        mime, _size, _mtime = query_file_info(path)
-        return (mime.startswith(("audio/", "video/")) or
-                lower.endswith((".mp3", ".flac", ".ogg", ".opus",
-                                ".m4a", ".wav", ".wma")))
+        try:
+            mime, _uncertain = Gio.content_type_guess(
+                os.path.basename(path), None)
+            if isinstance(mime, str) and mime.startswith(("audio/", "video/")):
+                return True
+        except Exception:
+            pass
+        return False
 
     # ------------------------------ Rendering ------------------------------
 
@@ -1027,14 +1053,18 @@ class PreviewPanel(PreviewToolbarMixin, MediaRendererMixin, DocsRendererMixin,
                 len(self._names))
             return
 
-        if not path or not os.path.exists(path):
+        if not path:
+            pack_hint(self._content, _("(file not found)"))
+            return
+
+        mime, size, _mtime = query_file_info(path)
+        if size < 0 and not os.path.exists(path):
             # F35: the name sits in the Nemo list – only the warning
             # hint remains, in the content area.
             pack_hint(self._content, _("(file not found)"))
             return
-
-        mime, size, mtime = query_file_info(path)
-        is_dir = os.path.isdir(path)
+        is_dir = (mime == "inode/directory"
+                  or (mime == "unknown" and os.path.isdir(path)))
 
         # F35: the former header fill (icon, name, type · size ·
         # modified date) is gone – the Nemo list shows all of that
@@ -1050,7 +1080,12 @@ class PreviewPanel(PreviewToolbarMixin, MediaRendererMixin, DocsRendererMixin,
             if self._conf_folder_contents:
                 self._render_folder(path)
             else:
-                self._render_generic()
+                self._render_generic(mime)
+        elif mime in ("inode/fifo", "inode/socket",
+                      "inode/chardevice", "inode/blockdevice"):
+            # P1: never dispatch special files (FIFO/socket/device) to
+            # extension-matched parsers, regardless of filename suffix.
+            self._render_generic(mime)
         elif mime == "image/svg+xml" or lower.endswith(".svg"):
             self._render_svg(path)
         elif (mime.startswith("image/") or
@@ -1065,19 +1100,19 @@ class PreviewPanel(PreviewToolbarMixin, MediaRendererMixin, DocsRendererMixin,
             else:
                 pack_hint(self._content, _("PDF preview not available – "
                            "install package gir1.2-poppler-0.18."))
-                self._render_generic()
+                self._render_generic(mime)
         elif mime.startswith("audio/") or lower.endswith((".mp3", ".flac", ".ogg", ".opus", ".m4a", ".wav", ".wma")):
             if _ensure_gst():
                 self._render_audio(path, uri)
             else:
                 pack_hint(self._content, _("Audio preview not available – "
                            "install package gir1.2-gst-plugins-base-1.0."))
-                self._render_generic()
+                self._render_generic(mime)
         elif mime.startswith("video/"):
             if _ensure_gst():
                 self._render_video(path, uri)
             else:
-                self._render_generic()
+                self._render_generic(mime)
         elif lower.endswith((".md", ".markdown")):
             self._render_markdown(path)
         elif lower.endswith(".eml") or mime == "message/rfc822":
@@ -1143,7 +1178,7 @@ class PreviewPanel(PreviewToolbarMixin, MediaRendererMixin, DocsRendererMixin,
                 % (os.path.basename(path), mime))
             self._render_text(path)
         else:
-            self._render_generic()
+            self._render_generic(mime)
 
     # --- individual renderers --------------------------------------------------
 
@@ -1291,8 +1326,10 @@ class PreviewPanel(PreviewToolbarMixin, MediaRendererMixin, DocsRendererMixin,
         # Read ONE line (256-byte cap), resolve env indirection,
         # map the interpreter basename to a GtkSource language id.
         try:
-            with open(path, "rb") as f:
-                head = f.readline(256)
+            raw = _read_regular_head(path, 256)
+            if not raw:
+                return None
+            head = raw.split(b"\n", 1)[0]
             if not head.startswith(b"#!"):
                 return None
             words = head[2:].decode("utf-8", "replace").strip().split()
@@ -1449,20 +1486,24 @@ class PreviewPanel(PreviewToolbarMixin, MediaRendererMixin, DocsRendererMixin,
 
 
     # → REF PAN-DOC-22
-    def _folder_symbol(self, theme, sil, is_dir, name, fg):
+    def _folder_symbol(self, theme, sil, picked, is_dir, name, fg):
         ic = Gtk.Image()
+        ctype = "inode/directory" if is_dir else "application/octet-stream"
+        sname = ("folder-symbolic" if is_dir
+                 else "text-x-generic-symbolic")
         try:
-            if is_dir:
-                ctype = "inode/directory"
+            if not is_dir:
+                ctype = Gio.content_type_guess(name, None)[0] or ctype
+            cached = picked.get(ctype)
+            if cached is not None:
+                sname = cached
             else:
-                ctype = Gio.content_type_guess(name, None)[0]
-            sname = ("folder-symbolic" if is_dir
-                     else "text-x-generic-symbolic")
-            for base in Gio.content_type_get_icon(ctype).get_names():
-                cand = base + "-symbolic"
-                if theme.has_icon(cand):
-                    sname = cand
-                    break
+                for base in Gio.content_type_get_icon(ctype).get_names():
+                    cand = base + "-symbolic"
+                    if theme.has_icon(cand):
+                        sname = cand
+                        break
+                picked[ctype] = sname
             if sname not in sil:
                 sil[sname] = _silhouette(theme, sname, fg)
             if sil[sname] is not None:
@@ -1477,11 +1518,10 @@ class PreviewPanel(PreviewToolbarMixin, MediaRendererMixin, DocsRendererMixin,
         return ctype, sname, ic
 
     # → REF PAN-DOC-23
-    def _folder_row(self, box, theme, sil, picked, fg, nr, path,
-                    name, is_dir):
-        ctype, sname, ic = self._folder_symbol(theme, sil, is_dir,
-                                               name, fg)
-        picked[ctype] = sname
+    def _folder_row(self, box, theme, sil, picked, fg, nr, name,
+                    is_dir, fsize):
+        _ctype, _sname, ic = self._folder_symbol(
+            theme, sil, picked, is_dir, name, fg)
         nm = Gtk.Label()
         if is_dir:
             nm.set_markup("<b>%s</b>"
@@ -1494,13 +1534,9 @@ class PreviewPanel(PreviewToolbarMixin, MediaRendererMixin, DocsRendererMixin,
         nm.set_tooltip_text(name)
         if name.startswith("."):
             nm.get_style_context().add_class("dim-label")
-        side = Gtk.Label(label=_("Folder") if is_dir else "")
-        if not is_dir:
-            try:
-                side.set_text(human_size(
-                    os.stat(os.path.join(path, name)).st_size))
-            except Exception as e:
-                dbg("panel/_folder_row: suppressed: %s" % e)
+        side = Gtk.Label(
+            label=_("Folder") if is_dir
+            else (human_size(fsize) if fsize is not None else ""))
         side.get_style_context().add_class("dim-label")
         side.set_halign(Gtk.Align.END)
         hbox = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL,
@@ -1537,28 +1573,6 @@ class PreviewPanel(PreviewToolbarMixin, MediaRendererMixin, DocsRendererMixin,
     # → REF PAN-DOC-25
     def _render_folder(self, path):
         # → REF PAN-FOLDER-1
-        dirs, files = [], []
-        try:
-            with os.scandir(path) as it:
-                for entry in it:
-                    (dirs if entry.is_dir() else files).append(
-                        entry.name)
-        except Exception:
-            pack_hint(self._content, _("Folder"))
-            return
-        total = len(dirs) + len(files)
-        if total == 0:
-            pack_hint(self._content, _("The folder is empty."))
-            return
-        hidden = sum(1 for n in dirs + files if n.startswith("."))
-        unit = _("file") if total == 1 else _("files")
-        if hidden > 0:
-            pack_hint(self._content,
-                      _("The folder contains %d %s, %d of them hidden.")
-                      % (total, unit, hidden))
-        else:
-            pack_hint(self._content,
-                      _("The folder contains %d %s.") % (total, unit))
         # 0.30.0: show hidden files only if Nemo shows them; an
         # unreadable setting falls back to showing everything.
         show_hidden = True
@@ -1567,16 +1581,30 @@ class PreviewPanel(PreviewToolbarMixin, MediaRendererMixin, DocsRendererMixin,
             show_hidden = nemo_prefs.get_boolean("show-hidden-files")
         except Exception as e:
             dbg("panel/_render_folder: suppressed: %s" % e)
-        if not show_hidden:
-            dirs = [n for n in dirs if not n.startswith(".")]
-            files = [n for n in files if not n.startswith(".")]
-        # F43: display order – folders before files, alphabetical
-        # (case-insensitive).
-        shown = ([(n, True) for n in sorted(dirs, key=str.lower)]
-                 + [(n, False) for n in sorted(files, key=str.lower)])
-        if not shown:
+        try:
+            rows, total, hidden, visible_total, truncated = (
+                scan_folder_bounded(path, show_hidden=show_hidden))
+        except Exception:
+            pack_hint(self._content, _("Folder"))
             return
-        rest = max(0, len(shown) - 300)
+        if total == 0:
+            pack_hint(self._content, _("The folder is empty."))
+            return
+        unit = _("file") if total == 1 else _("files")
+        if truncated:
+            pack_hint(self._content,
+                      _("The folder contains more than %d %s.")
+                      % (total, unit))
+        elif hidden > 0:
+            pack_hint(self._content,
+                      _("The folder contains %d %s, %d of them hidden.")
+                      % (total, unit, hidden))
+        else:
+            pack_hint(self._content,
+                      _("The folder contains %d %s.") % (total, unit))
+        if not rows:
+            return
+        rest = max(0, visible_total - len(rows))
         box = Gtk.ListBox()
         box.set_selection_mode(Gtk.SelectionMode.NONE)
         theme = Gtk.IconTheme.get_default()
@@ -1584,11 +1612,13 @@ class PreviewPanel(PreviewToolbarMixin, MediaRendererMixin, DocsRendererMixin,
         fg = self.get_style_context().get_color(Gtk.StateFlags.NORMAL)
         sil = {}
         last_row = None
-        for nr, (name, is_dir) in enumerate(shown[:300]):
-            last_row = self._folder_row(box, theme, sil, picked, fg,
-                                        nr, path, name, is_dir)
-        if rest > 0:
-            more = Gtk.Label(label=_("… and %d more") % rest)
+        for nr, (name, is_dir, fsize) in enumerate(rows):
+            last_row = self._folder_row(
+                box, theme, sil, picked, fg, nr, name, is_dir, fsize)
+        if truncated or rest > 0:
+            more_txt = (_("… and more") if truncated
+                        else (_("… and %d more") % rest))
+            more = Gtk.Label(label=more_txt)
             more.get_style_context().add_class("dim-label")
             more.set_halign(Gtk.Align.START)
             # Same row padding as the rows above (0.31.11).
@@ -1602,21 +1632,23 @@ class PreviewPanel(PreviewToolbarMixin, MediaRendererMixin, DocsRendererMixin,
             last_row.set_margin_bottom(8)
         self._content.pack_start(self._folder_scroll(box),
                                  True, True, 0)
-        dbg("Folder list: %d entries, %d rows built"
-            % (total, min(300, len(shown))))
+        dbg("Folder list: %d%s entries, %d rows built (cap %d)"
+            % (total, "+" if truncated else "", len(rows), FOLDER_ROW_CAP))
         # 0.31.1: log content type → chosen symbol; since 0.31.2 the
         # silhouette count, since 0.31.3 the foreground color.
-        dbg("Folder icons: " + ", ".join(
-            "%s→%s" % kv for kv in sorted(picked.items()))
-            + " – silhouettes redrawn: %d/%d"
-            " – fg color: %d,%d,%d"
-            % (sum(1 for p in sil.values() if p is not None),
-               len(sil),
-               int(round(fg.red * 255)), int(round(fg.green * 255)),
-               int(round(fg.blue * 255))))
+        if debug_log_active():
+            dbg("Folder icons: " + ", ".join(
+                "%s→%s" % kv for kv in sorted(picked.items()))
+                + " – silhouettes redrawn: %d/%d"
+                " – fg color: %d,%d,%d"
+                % (sum(1 for p in sil.values() if p is not None),
+                   len(sil),
+                   int(round(fg.red * 255)), int(round(fg.green * 255)),
+                   int(round(fg.blue * 255))))
 
-    def _render_generic(self):
-        mime, size, mtime = query_file_info(self._path)
+    def _render_generic(self, mime=None):
+        if not mime:
+            mime, _size, _mtime = query_file_info(self._path)
         big = Gtk.Image()
         try:
             icon = Gio.content_type_get_icon(mime or "text-x-generic")
@@ -2544,7 +2576,7 @@ class PreviewPanel(PreviewToolbarMixin, MediaRendererMixin, DocsRendererMixin,
             dbg("panel/_update_rec_dot: suppressed: %s" % e)
 
 
-PREVIEWER_VERSION = "1.24.17"
+PREVIEWER_VERSION = "1.24.18"
 dbg("previewer_panel %s loaded (F28/F29/F31 core: dispatch, helpers, "
     "config; renderers and toolbar as mixins)"
     % PREVIEWER_VERSION)

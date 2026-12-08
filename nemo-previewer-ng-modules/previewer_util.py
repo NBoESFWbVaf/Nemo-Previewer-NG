@@ -2,13 +2,14 @@
 # -*- coding: utf-8 -*-
 """
 nemo-previewer-ng
-previewer_util.py – Version 1.24.17
+previewer_util.py – Version 1.24.18
 
 Shared helpers and constants: logging and diagnostics, step
 trace, type helpers, pixbuf and byte-reading helpers.
 """
 
 import gettext
+import heapq
 import math
 import os
 import re
@@ -328,6 +329,12 @@ POLL_MS = 500              # selection polling timer (safety net)
 MAX_TEXT_BYTES = 256 * 1024
 MAX_TEXT_LINES = 2000
 MAX_IMAGE_HEIGHT = 1600
+# P1: directory and file-size scanning limits (prevent UI freezes on
+# huge folders or slow network mounts).
+FOLDER_SCAN_ENTRY_CAP = 5000
+FOLDER_SCAN_TIME_BUDGET = 0.25
+FOLDER_ROW_CAP = 300
+FOLDER_STAT_TIME_BUDGET = 0.15
 TOGGLE_ACCEL_KEY = Gdk.KEY_p
 TOGGLE_ACCEL_MODS = Gdk.ModifierType.CONTROL_MASK | Gdk.ModifierType.MOD1_MASK
 # F65: debug log file – the settings toggle or NEMO_PREVIEWER_NG_DEBUG=1
@@ -634,18 +641,132 @@ def format_seconds(sec):
 
 # → REF UT-DOC-6
 def query_file_info(path):
+    # P1: single os.stat() fast-path – directories and special files
+    # (FIFOs, sockets, devices) never trigger GIO content sniffing, and
+    # regular files with a certain filename glob skip opening the file.
     mime, size, mtime = "unknown", -1, -1
     try:
+        st = os.stat(path)
+        size = st.st_size
+        mtime = int(st.st_mtime)
+        mode = st.st_mode
+        if stat.S_ISDIR(mode):
+            return "inode/directory", size, mtime
+        if not stat.S_ISREG(mode):
+            if stat.S_ISFIFO(mode):
+                return "inode/fifo", size, mtime
+            if stat.S_ISSOCK(mode):
+                return "inode/socket", size, mtime
+            if stat.S_ISCHR(mode):
+                return "inode/chardevice", size, mtime
+            if stat.S_ISBLK(mode):
+                return "inode/blockdevice", size, mtime
+            return "application/octet-stream", size, mtime
+        try:
+            guessed, uncertain = Gio.content_type_guess(
+                os.path.basename(path), None)
+        except Exception:
+            guessed, uncertain = None, True
+        if (isinstance(guessed, str) and guessed
+                and not uncertain
+                and guessed != "application/octet-stream"):
+            return guessed, size, mtime
+        if size == 0:
+            if (isinstance(guessed, str) and guessed
+                    and guessed != "application/octet-stream"):
+                return guessed, size, mtime
+            return "application/x-zerosize", size, mtime
         f = Gio.File.new_for_path(path)
         info = f.query_info(
-            "standard::size,standard::content-type,time::modified",
+            "standard::content-type",
             Gio.FileQueryInfoFlags.NONE, None)
-        mime = info.get_content_type() or mime
-        size = info.get_size()
-        mtime = info.get_attribute_uint64("time::modified")
+        mime = info.get_content_type() or guessed or mime
     except Exception as e:
         dbg("util/query_file_info: suppressed: %s" % e)
     return mime, size, mtime
+
+
+def scan_folder_bounded(path, show_hidden=True,
+                        max_entries=FOLDER_SCAN_ENTRY_CAP,
+                        time_budget=FOLDER_SCAN_TIME_BUDGET,
+                        row_cap=FOLDER_ROW_CAP,
+                        stat_budget=FOLDER_STAT_TIME_BUDGET):
+    # P1: bounded directory scan and row sizing – enforces both an
+    # entry cap and a wall-clock time budget so huge folders or slow
+    # network mounts never block the GTK main thread.
+    dirs = []
+    files = []
+    total = 0
+    hidden = 0
+    truncated = False
+    max_entries = max(0, int(max_entries))
+    row_cap = max(0, int(row_cap))
+    scan_deadline = time.monotonic() + max(0.001, float(time_budget))
+    with os.scandir(path) as it:
+        for entry in it:
+            if total >= max_entries:
+                truncated = True
+                break
+            if (total & 15) == 15 and time.monotonic() >= scan_deadline:
+                truncated = True
+                break
+            name = entry.name
+            total += 1
+            is_hidden = name.startswith(".")
+            if is_hidden:
+                hidden += 1
+                if not show_hidden:
+                    continue
+            try:
+                is_dir = entry.is_dir(follow_symlinks=False)
+                if not is_dir and entry.is_symlink():
+                    is_dir = entry.is_dir(follow_symlinks=True)
+            except OSError:
+                is_dir = False
+            key = name.lower()
+            if is_dir:
+                dirs.append((key, name, entry))
+            else:
+                files.append((key, name, entry))
+    visible_total = len(dirs) + len(files)
+    if row_cap <= 0 or visible_total == 0:
+        return [], total, hidden, visible_total, truncated
+    # Pick only the top row_cap entries (folders before files, case-
+    # insensitive alphabetical) instead of sorting thousands of hidden
+    # tail rows.
+    if len(dirs) <= row_cap:
+        shown_dirs = sorted(dirs, key=lambda x: (x[0], x[1]))
+    else:
+        shown_dirs = heapq.nsmallest(row_cap, dirs, key=lambda x: (x[0], x[1]))
+    rem_slots = max(0, row_cap - len(shown_dirs))
+    if rem_slots == 0:
+        shown_files = []
+    elif len(files) <= rem_slots:
+        shown_files = sorted(files, key=lambda x: (x[0], x[1]))
+    else:
+        shown_files = heapq.nsmallest(
+            rem_slots, files, key=lambda x: (x[0], x[1]))
+
+    rows = [(name, True, None) for _k, name, _ent in shown_dirs]
+    stat_deadline = time.monotonic() + max(0.001, float(stat_budget))
+    stat_expired = False
+    for _k, name, entry in shown_files:
+        fsize = None
+        if not stat_expired:
+            if time.monotonic() >= stat_deadline:
+                stat_expired = True
+            else:
+                try:
+                    if entry.is_symlink():
+                        st = entry.stat(follow_symlinks=True)
+                    else:
+                        st = entry.stat(follow_symlinks=False)
+                    if stat.S_ISREG(st.st_mode):
+                        fsize = st.st_size
+                except OSError:
+                    fsize = None
+        rows.append((name, False, fsize))
+    return rows, total, hidden, visible_total, truncated
 
 
 # --- Shared base helpers (F31: formerly in previewer_panel.py) ---
@@ -979,5 +1100,5 @@ def center_window(win, width):
         dbg("util/center_window: suppressed: %s" % e)
 
 # Version: checked at load time by the entry point (previewer.py).
-PREVIEWER_VERSION = "1.24.17"
+PREVIEWER_VERSION = "1.24.18"
 dbg("previewer_util %s loaded" % PREVIEWER_VERSION)

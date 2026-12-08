@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """
 nemo-previewer-ng
-previewer_toolbar.py – Version 1.24.17
+previewer_toolbar.py – Version 1.24.18
 
 Panel toolbar and settings window: action bar, preview toggle,
 Ctrl+Alt+P shortcut and all preference widgets.
@@ -834,17 +834,29 @@ class PreviewToolbarMixin:
 
     # → REF TB-DOC-19
     def _xbit_candidate(self, path):
-        # F74: only files the kernel can execute qualify: shebang
-        # scripts and ELF binaries (first 4 bytes, capped read).
+        # F74/P1: only regular files the kernel can execute qualify:
+        # shebang scripts and ELF binaries (non-blocking 4-byte read
+        # after fstat S_ISREG so FIFOs/devices never hang Nemo).
+        if not path:
+            return False
+        fd = -1
         try:
-            if not path or not os.path.isfile(path):
+            open_flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0)
+            fd = os.open(path, open_flags)
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
                 return False
-            with open(path, "rb") as fh:
-                head = fh.read(4)
+            head = os.read(fd, 4)
             return head.startswith(b"\x7fELF") or head.startswith(b"#!")
         except Exception as e:
             dbg("toolbar/_xbit_candidate: suppressed: %s" % e)
             return False
+        finally:
+            if fd >= 0:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
 
     @staticmethod
     def _xbit_add_mask(mode):
@@ -859,28 +871,42 @@ class PreviewToolbarMixin:
         # F74/S8: remove all execute bits (u/g/o), or add execute bits
         # masked to existing read bits so private files stay private.
         path = self._path
-        if not path or not os.path.isfile(path):
+        if not path:
             return
+        fd = -1
         try:
-            st = os.stat(path)
+            open_flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0)
+            fd = os.open(path, open_flags)
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                return
             mode = stat.S_IMODE(st.st_mode)
             if mode & 0o111:
-                os.chmod(path, mode & ~0o111)
+                os.fchmod(fd, mode & ~0o111)
                 dbg("toolbar/xbit: %s: x-bits removed (u/g/o)"
                     % os.path.basename(path))
             else:
                 xmask = self._xbit_add_mask(mode)
-                os.chmod(path, mode | xmask)
+                os.fchmod(fd, mode | xmask)
                 dbg("toolbar/xbit: %s: x-bits set (mask 0%o)"
                     % (os.path.basename(path), xmask))
             self._update_xbit_button()
         except Exception as e:
             dbg("toolbar/_on_xbit_clicked: suppressed: %s" % e)
+        finally:
+            if fd >= 0:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
 
     # → REF TB-DOC-21
     def _update_xbit_button(self):
-        # F74: single refresh point (render/toggle/monitor):
+        # F74/P1: single refresh point (render/toggle/monitor):
         # visibility, tooltip, red state and the live file monitor.
+        # Computes candidate + execute bit once and passes it to
+        # _update_run_buttons so every selection click opens the file
+        # at most once.
         path = self._path
         on = False
         try:
@@ -907,7 +933,7 @@ class PreviewToolbarMixin:
         # F93: the run buttons share the same visibility domain and
         # the same file monitor – this keeps them in sync on every
         # render, chmod and toggle as well.
-        self._update_run_buttons()
+        self._update_run_buttons(on=on)
 
     # → REF TB-DOC-22
     def _xbit_watch(self, path):
@@ -936,17 +962,18 @@ class PreviewToolbarMixin:
         self._update_xbit_button()
 
     # → REF TB-RUN-3
-    def _update_run_buttons(self):
-        # F93: the two run buttons are visible exactly when a single
+    def _update_run_buttons(self, on=None):
+        # F93/P1: the two run buttons are visible exactly when a single
         # executable file is previewed (ELF/shebang + execute bit).
-        on = False
-        try:
-            path = self._path
-            if (path and len(self._names) == 1
-                    and self._xbit_candidate(path)):
-                on = bool(os.stat(path).st_mode & 0o111)
-        except Exception as e:
-            dbg("toolbar/_update_run_buttons: suppressed: %s" % e)
+        if on is None:
+            on = False
+            try:
+                path = self._path
+                if (path and len(self._names) == 1
+                        and self._xbit_candidate(path)):
+                    on = bool(os.stat(path).st_mode & 0o111)
+            except Exception as e:
+                dbg("toolbar/_update_run_buttons: suppressed: %s" % e)
         if on:
             self._btn_run_term.show()
             self._btn_run.show()
@@ -1039,7 +1066,7 @@ class PreviewToolbarMixin:
         # F80: a PDF falls through to _print_document and prints
         # directly (poppler only).
         path = self._path
-        if not path:
+        if not path or not os.path.isfile(path):
             return
         ext = os.path.splitext(path.lower())[1]
         if ext in _PRINT_TEXT_EXTS:
@@ -1146,7 +1173,7 @@ class PreviewToolbarMixin:
             self._btn_archive.hide()
 
 
-PREVIEWER_VERSION = "1.24.17"
+PREVIEWER_VERSION = "1.24.18"
 dbg("previewer_toolbar %s loaded (F29: action bar, settings dialog, "
     "Ctrl+Alt+P shortcut as its own mixin)"
     % PREVIEWER_VERSION)

@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """
 nemo-previewer-ng
-previewer_render_media.py – Version 1.24.17
+previewer_render_media.py – Version 1.24.18
 
 Media renderers: images and SVG (EXIF-aware), audio with player
 and seek bar, video info tiles.
@@ -1931,25 +1931,41 @@ class MediaRendererMixin:
             return False
         try:
             folder = os.path.dirname(deleted) or "."
-            try:
-                entries = sorted(os.listdir(folder))
-            except Exception as e:
-                dbg("media/_dauerplay_advance: listdir failed: %s" % e)
-                return False
             exts = (".mp3", ".flac", ".ogg", ".opus",
                     ".m4a", ".wav", ".wma")
             old_name = os.path.basename(deleted)
-            audio = [
-                f for f in entries
-                if f.lower().endswith(exts)
-                and os.path.isfile(os.path.join(folder, f))
-            ]
-            nxt = None
-            after = [f for f in audio if f > old_name]
-            if after:
-                nxt = after[0]
-            elif audio:
-                nxt = audio[0]      # wrap-around: deleted was last
+            # P1: single bounded scandir pass in O(1) memory – avoids
+            # allocating/sorting 100k+ entries on huge folders and only
+            # checks is_file() on candidate audio extensions.
+            after_min = None
+            first_min = None
+            scanned = 0
+            deadline = time.monotonic() + 0.25
+            try:
+                with os.scandir(folder) as it:
+                    for entry in it:
+                        if scanned >= 10000:
+                            break
+                        if (scanned & 15) == 15 and time.monotonic() >= deadline:
+                            break
+                        scanned += 1
+                        fname = entry.name
+                        if not fname.lower().endswith(exts):
+                            continue
+                        try:
+                            if not entry.is_file():
+                                continue
+                        except OSError:
+                            continue
+                        if fname > old_name:
+                            if after_min is None or fname < after_min:
+                                after_min = fname
+                        if first_min is None or fname < first_min:
+                            first_min = fname
+            except Exception as e:
+                dbg("media/_dauerplay_advance: scandir failed: %s" % e)
+                return False
+            nxt = after_min if after_min is not None else first_min
             if not nxt:
                 dbg("media/_dauerplay_advance: no audio file left")
                 return False
@@ -2186,7 +2202,7 @@ class MediaRendererMixin:
         return btn
 
 
-PREVIEWER_VERSION = "1.24.17"
+PREVIEWER_VERSION = "1.24.18"
 dbg("previewer_render_media %s loaded (F31: image/SVG/audio/video "
     "renderer; F79: Dauerplay toggle; R9/B7 discipline and caps stay)"
     % PREVIEWER_VERSION)

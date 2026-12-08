@@ -4,7 +4,7 @@
 #
 msgid ""
 msgstr ""
-"Project-Id-Version: nemo-previewer-ng 1.24.17\n"
+"Project-Id-Version: nemo-previewer-ng 1.24.18\n"
 "Report-Msgid-Bugs-To: \n"
 "POT-Creation-Date: 2026-11-07 12:00+0000\n"
 "PO-Revision-Date: 2026-11-07 12:00+0000\n"
@@ -24,6 +24,9 @@ msgstr "… und %d weitere"
 
 msgid "… and %d more events"
 msgstr "… und %d weitere Termine"
+
+msgid "… and more"
+msgstr "… und weitere"
 
 msgid "… details in the file"
 msgstr "… weitere Angaben in der Datei"
@@ -725,6 +728,9 @@ msgstr "Der Ordner enthält %d %s, %d davon verborgen."
 
 msgid "The folder contains %d %s."
 msgstr "Der Ordner enthält %d %s."
+
+msgid "The folder contains more than %d %s."
+msgstr "Der Ordner enthält mehr als %d %s."
 
 msgid "The folder is empty."
 msgstr "Der Ordner ist leer."

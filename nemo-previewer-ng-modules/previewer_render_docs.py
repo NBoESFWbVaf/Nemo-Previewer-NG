@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """
 nemo-previewer-ng
-previewer_render_docs.py – Version 1.24.17
+previewer_render_docs.py – Version 1.24.18
 
 Document renderers: PDF as scrollable pages, office documents
 via LibreOffice background conversion with caching.
@@ -13,6 +13,7 @@ import sys
 import hashlib
 import shutil
 import signal
+import stat
 import subprocess
 import time
 import urllib.parse
@@ -80,33 +81,42 @@ def office_cache_path(path):
     return os.path.join(office_cache_dir(), key + ".pdf")
 
 
-# F70: total size cap of the conversion cache.
+# F70/P1: total size cap and bounded scan limits of the conversion cache.
 _OFFICE_CACHE_MAX = 256 * 1024 * 1024
+_OFFICE_CACHE_SCAN_CAP = 5000
+_OFFICE_CACHE_SCAN_BUDGET = 0.25
 
 
 def office_cache_evict():
-    # F70: keep the conversion cache bounded – when the total
-    # exceeds the cap, the oldest files go first.
+    # F70/P1: keep the conversion cache bounded – single scandir pass
+    # with entry/time caps and symlink-safe lstat; oldest files go first.
     try:
         entries = []
         total = 0
-        for name in os.listdir(office_cache_dir()):
-            fp = os.path.join(office_cache_dir(), name)
-            try:
-                st = os.stat(fp)
-            except OSError:
-                continue
-            if os.path.isfile(fp):
-                entries.append((st.st_mtime, st.st_size, fp))
-                total += st.st_size
+        scanned = 0
+        deadline = time.monotonic() + _OFFICE_CACHE_SCAN_BUDGET
+        with os.scandir(office_cache_dir()) as it:
+            for entry in it:
+                if scanned >= _OFFICE_CACHE_SCAN_CAP:
+                    break
+                if (scanned & 15) == 15 and time.monotonic() >= deadline:
+                    break
+                scanned += 1
+                try:
+                    st = entry.stat(follow_symlinks=False)
+                except OSError:
+                    continue
+                if stat.S_ISREG(st.st_mode):
+                    entries.append((st.st_mtime, st.st_size, entry.path))
+                    total += st.st_size
         if total <= _OFFICE_CACHE_MAX:
             return
         entries.sort()
-        for mtime, size, fp in entries:
+        for _mtime, size, fp in entries:
             if total <= _OFFICE_CACHE_MAX:
                 break
             try:
-                os.remove(fp)
+                os.unlink(fp)
                 total -= size
                 dbg("docs/office_cache_evict: removed: %s" % fp)
             except OSError:
@@ -1010,7 +1020,7 @@ class DocsRendererMixin:
         page.render_for_printing(cr)
 
 
-PREVIEWER_VERSION = "1.24.17"
+PREVIEWER_VERSION = "1.24.18"
 dbg("previewer_render_docs %s loaded (F31: PDF/office renderer; "
     "page caps and LibreOffice cache stay)"
     % PREVIEWER_VERSION)
