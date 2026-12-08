@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """
 nemo-previewer-ng
-previewer_util.py – Version 1.24.15
+previewer_util.py – Version 1.24.16
 
 Shared helpers and constants: logging and diagnostics, step
 trace, type helpers, pixbuf and byte-reading helpers.
@@ -11,6 +11,8 @@ trace, type helpers, pixbuf and byte-reading helpers.
 import gettext
 import math
 import os
+import re
+import stat
 import sys
 import time
 import xml.parsers.expat as _expat
@@ -45,15 +47,103 @@ class _PoTranslations(gettext.NullTranslations):
         return self._catalog.get(msgid, msgid)
 
 
+_PO_MAX_BYTES = 512 * 1024
+_PO_LANG_RE = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
+_PO_FMT_TOKEN_RE = re.compile(
+    r"%(?:%|(?:\(([^)]+)\))?[#0\-+]?(\*|\d+)?(?:\.(\*|\d+))?[hlL]?"
+    r"([diouxXeEfFgGcrsa]))"
+)
+
+
+def _po_fmt_group(conv):
+    if conv in ("d", "i", "u", "o", "x", "X"):
+        return "int"
+    if conv in ("e", "E", "f", "F", "g", "G"):
+        return "float"
+    if conv == "c":
+        return "char"
+    return "str"
+
+
+def _po_fmt_specs(text):
+    # Extract printf-style % format specs from text; returns
+    # (specs, has_escaped_pct, has_invalid_pct).
+    specs = []
+    has_escaped = False
+    has_invalid = False
+    pos = 0
+    while True:
+        idx = text.find("%", pos)
+        if idx == -1:
+            break
+        m = _PO_FMT_TOKEN_RE.match(text, idx)
+        if not m:
+            has_invalid = True
+            pos = idx + 1
+            continue
+        if m.group(0) == "%%":
+            has_escaped = True
+            pos = m.end()
+            continue
+        name, width, prec, conv = m.group(1), m.group(2), m.group(3), m.group(4)
+        if width == "*":
+            specs.append((None, "int"))
+        if prec == "*":
+            specs.append((None, "int"))
+        specs.append((name, _po_fmt_group(conv)))
+        pos = m.end()
+    return specs, has_escaped, has_invalid
+
+
+def _po_fmt_compatible(msgid, msgstr):
+    # B5: guard against runtime TypeError/ValueError when a custom or
+    # edited .po entry has mismatched or malformed % format placeholders.
+    k_specs, k_esc, k_bad = _po_fmt_specs(msgid)
+    if k_bad or (not k_specs and not k_esc):
+        return True
+    v_specs, _, v_bad = _po_fmt_specs(msgstr)
+    if v_bad:
+        return False
+    if not k_specs:
+        return not v_specs
+    k_named = {k: t for k, t in k_specs if k is not None}
+    k_pos = [t for k, t in k_specs if k is None]
+    if k_named and k_pos:
+        return False
+    v_named = [(k, t) for k, t in v_specs if k is not None]
+    v_pos = [t for k, t in v_specs if k is None]
+    if k_named:
+        if v_pos:
+            return False
+        for k, t in v_named:
+            if k not in k_named or k_named[k] != t:
+                return False
+        return True
+    if v_named:
+        return False
+    return v_pos == k_pos
+
+
 def _po_unesc(text):
-    # Unescape the po subset of the project's own files: \n, \" and \\.
+    # Unescape standard .po escape sequences: \n, \t, \r, \" and \\.
     out = []
     i = 0
-    while i < len(text):
-        if text[i] == "\\" and i + 1 < len(text):
+    n = len(text)
+    while i < n:
+        if text[i] == "\\" and i + 1 < n:
             nxt = text[i + 1]
-            out.append("\n" if nxt == "n"
-                       else ('"' if nxt == '"' else nxt))
+            if nxt == "n":
+                out.append("\n")
+            elif nxt == "t":
+                out.append("\t")
+            elif nxt == "r":
+                out.append("\r")
+            elif nxt == '"':
+                out.append('"')
+            elif nxt == "\\":
+                out.append("\\")
+            else:
+                out.append(nxt)
             i += 2
         else:
             out.append(text[i])
@@ -70,29 +160,65 @@ def _po_inner(part):
 
 
 def _po_read(path):
-    # Minimal parser for the well-formed po files this project ships
-    # (comments, msgid/msgstr, adjacent segments); empty key = header.
+    # B5: hardened .po parser – TOCTOU-free bounded read (O_NONBLOCK +
+    # fstat + 512 KB cap), skips fuzzy/untranslated entries, and rejects
+    # translations whose % placeholders are incompatible with msgid.
+    open_flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0)
     try:
-        with open(path, "r", encoding="utf-8") as fh:
-            lines = fh.read().splitlines()
+        fd = os.open(path, open_flags)
+    except OSError:
+        return None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size > _PO_MAX_BYTES:
+            return None
+        with os.fdopen(fd, "rb") as fh:
+            fd = -1
+            raw = fh.read(_PO_MAX_BYTES + 1)
+        if len(raw) > _PO_MAX_BYTES or b"\x00" in raw:
+            return None
+        lines = raw.decode("utf-8-sig").splitlines()
     except Exception:
         return None
+    finally:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
     entries = {}
     key = None
     val = ""
     mode = 0
+    is_fuzzy = False
 
     def store():
-        if key is not None and key:
-            entries[key] = val
+        if key and val and not is_fuzzy:
+            if _po_fmt_compatible(key, val):
+                entries[key] = val
+
+    def flush():
+        nonlocal key, val, mode, is_fuzzy
+        if mode == 2:
+            store()
+            key = None
+            val = ""
+            mode = 0
+            is_fuzzy = False
 
     for line in lines:
         s = line.strip()
-        if not s or s[0] == "#":
+        if not s:
+            flush()
+            is_fuzzy = False
+            continue
+        if s[0] == "#":
+            flush()
+            if s.startswith("#,") and re.search(r"\bfuzzy\b", s[2:]):
+                is_fuzzy = True
             continue
         if s.startswith("msgid "):
-            if mode == 2:
-                store()
+            flush()
             key = _po_unesc(_po_inner(s[6:]))
             val = ""
             mode = 1
@@ -105,8 +231,7 @@ def _po_read(path):
                 key += part
             elif mode == 2:
                 val += part
-    if mode == 2:
-        store()
+    flush()
     return entries
 
 
@@ -118,8 +243,10 @@ def _po_translation():
     except Exception:
         return None
     for name in names:
-        code = name.split(".")[0].split("@")[0]
-        if not code or code == "C":
+        if not isinstance(name, str):
+            continue
+        code = name.split(".")[0].split("@")[0].strip()
+        if not code or code == "C" or not _PO_LANG_RE.match(code):
             continue
         path = os.path.join(_PO_DIR, code + ".po")
         if os.path.isfile(path):
@@ -796,5 +923,5 @@ def center_window(win, width):
         dbg("util/center_window: suppressed: %s" % e)
 
 # Version: checked at load time by the entry point (previewer.py).
-PREVIEWER_VERSION = "1.24.15"
+PREVIEWER_VERSION = "1.24.16"
 dbg("previewer_util %s loaded" % PREVIEWER_VERSION)

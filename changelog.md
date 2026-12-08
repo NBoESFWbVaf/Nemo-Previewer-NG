@@ -9,6 +9,15 @@ All notable changes to the Nemo Previewer are documented in this file. Format: [
 - Repo cleanup (user decision): the flat module copies in the repository root are gone – the seven `previewer_*.py` modules, `REFERENCE.md` and `po/de.po` live only in the subfolder `nemo-previewer-modules/`, as in the 1.0.0 release tree. The root keeps the entry point `previewer.py`, the docs and the pot file. The INSTALL copy steps now source the modules and the translation catalog from the subfolder (they had referenced root paths that the 1.0.0 tree no longer had). No code change, no version bump – the deployment layout is untouched.
 - Repo cleanup (user decision, follow-up): the two unused duplicate copies `previewer_render_select.py` and `previewer_render_util.py` in `nemo-previewer-modules/` are gone. They were byte-identical leftovers of the module-split era, imported by nothing (the code imports `previewer_select` and `previewer_util`); both were verified byte-identical to the current 1.19.3 modules immediately before deletion, so nothing newer was lost. The real modules are untouched. No code change, no version bump – the deployment layout is untouched.
 
+## \[1.24.16\] – 2026-12-08
+
+### Fixed
+
+- B5: i18n, PO catalog parity, `.po` parser hardening, and `%`-format-string audit:
+  - `previewer_toolbar.py`: wrap the five document dark-mode settings strings (`"Dark mode for documents"`, `"Auto (dark theme)"`, `"Always"`, `"Never"`, `"Invert light PDF and Office pages in a dark theme"`) in `_()` so their existing German translations in `po/de.po` take effect (100% 224/224 parity across code, `.pot`, and `de.po`).
+  - `previewer_util.py` (`_po_translation`, `_po_read`, `_po_unesc`, `_po_fmt_compatible`): validate locale codes against `^[A-Za-z0-9_-]{1,32}$` to block `LANGUAGE` path-traversal attacks; load `.po` files via TOCTOU-free `O_NONBLOCK` open + `fstat` regular-file check with a 512 KB cap and UTF-8 BOM support; unescape `\t` and `\r`; skip untranslated empty `msgstr ""` and `#, fuzzy` entries (including consecutive entries without blank lines); and validate `%`-format placeholders against `msgid` so malformed custom translations fall back to English instead of crashing at runtime.
+  - `nemo-previewer-ng-modules/po/de.po`: add `Language-Team: German` header so `msgfmt --check --check-accelerators` passes with zero warnings and zero errors.
+
 ## \[1.24.15\] – 2026-12-08
 
 ### Fixed
