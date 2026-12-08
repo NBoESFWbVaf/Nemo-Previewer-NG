@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """
 nemo-previewer-ng
-previewer_render_text.py – Version 1.24.9
+previewer_render_text.py – Version 1.24.11
 
 Text renderers: plain text and source code, Markdown, e-mail,
 e-books, vCards and the font waterfall preview.
@@ -1158,13 +1158,19 @@ def _md_html_extras(markup, base_dir=None):
         return "<span class='md-embed'>%s</span>" % target_esc
 
     def _local_img_attr(am):
-        quote = am.group(1) or '"'
-        src = am.group(2)
-        low = html.unescape(src).strip().lower()
-        if low.startswith(("data:", "#")):
+        if am.group(1) is not None:
+            quote, src = '"', am.group(1)
+        elif am.group(2) is not None:
+            quote, src = "'", am.group(2)
+        else:
+            quote, src = '"', am.group(3)
+        low = re.sub(r"[\x00-\x20]+", "", html.unescape(src)).lower()
+        if low.startswith("#"):
             return am.group(0)
-        if "://" in low and not low.startswith("file:"):
-            return am.group(0)
+        if low.startswith("data:"):
+            if _EML_SAFE_DATA_IMG_RE.match(low):
+                return am.group(0)
+            return "src=%s%s" % (quote, quote)
         full = _md_safe_local_path(base_dir, src)
         if not full:
             return "src=%s%s" % (quote, quote)
@@ -1174,30 +1180,28 @@ def _md_html_extras(markup, base_dir=None):
         return "src=%s%s%s" % (quote, html.escape(uri, quote=True), quote)
 
     def _local_img_tag(m):
-        tag = m.group(0)
-        tag = re.sub(
-            r"(?is)\bsrc\s*=\s*([\"'])([^\"']*)\1",
-            _local_img_attr, tag)
-        tag = re.sub(
-            r"(?is)\bsrc\s*=\s*()([^\s\"'<>]+)",
-            _local_img_attr, tag)
-        return tag
+        return re.sub(
+            r"(?is)\bsrc\s*=\s*"
+            r"(?:\"([^\"]*)\"|'([^']*)'|([^\s\"'>][^\s>]*))",
+            _local_img_attr, m.group(0))
 
     for i in range(0, len(parts), 2):
         seg = parts[i]
         seg = re.sub(r"!\[\[([^\]|]+)\]\]", _embed, seg)
         seg = re.sub(r"\[\[([^\]|]+)(?:\|([^\]]+))?\]\]",
                      _md_html_wikilink, seg)
-        seg = re.sub(
-            r"(?is)<img(?=\s)[^<>\"']*(?:(?:\"[^\"<]*\"|'[^'<]*')[^<>\"']*)*>",
-            _local_img_tag, seg)
         seg = re.sub(r"==([^=\n]+)==", r"<mark>\1</mark>", seg)
         seg = re.sub(r"%%[\s\S]*?%%", "", seg)
         seg = re.sub(r"(?<!~)~([^~\n]+)~(?!~)", r"<sub>\1</sub>", seg)
         seg = re.sub(r"(?<!\^)\^([^\^\n]+)\^(?!\^)",
                      r"<sup>\1</sup>", seg)
         parts[i] = seg
-    return "".join(parts)
+    # S4: enforce local-path containment on ALL literal <img> tags
+    # (including raw HTML wrapped in <pre> or <code>; real Markdown
+    # code blocks already escape '<img' as '&lt;img').
+    return re.sub(
+        r"(?is)<img(?=[\s/])" + _HTML_ATTRS_PAT + r">",
+        _local_img_tag, "".join(parts))
 
 
 # → REF TXT-DOC-110
@@ -1343,21 +1347,33 @@ def _md_font_family():
     return _MD_FONT_CACHE
 
 
+_HTML_ATTRS_PAT = r"(?:=\s*(?:\"[^\"]*\"|'[^']*')|=(?!\s*[\"'])|[^=>])*"
 _CSS_HEX_ESC_RE = re.compile(r"\\([0-9a-fA-F]{1,6})\s?")
-_CSS_URL_RE = re.compile(r"(?is)url\(\s*([^()]*)\)")
+_CSS_URL_RE = re.compile(
+    r"(?is)url\s*\(\s*((?:\"[^\"]*\"|'[^']*'|[^()\"'])*)\)")
+_CSS_IMGSET_RE = re.compile(
+    r"(?is)(?:-[a-z0-9]+-)?image-set\s*\("
+    r"(?:\"[^\"]*\"|'[^']*'|[^()\"']"
+    r"|\((?:\"[^\"]*\"|'[^']*'|[^()\"'])*\))*\)")
+_MD_BAD_HREF_RE = re.compile(
+    r"^(?:javascript:|vbscript:|data:|file:)", re.IGNORECASE)
+_MD_BAD_IMG_SRC_RE = re.compile(
+    r"^(?:https?:|ftps?:|javascript:|vbscript:|blob:|wss?:|about:"
+    r"|previewer-res:|cid:|mailto:|//)", re.IGNORECASE)
 
 
 def _strip_html_block_tags(text, block_tags, void_tags=()):
-    # S1/S2: linear O(N) single-pass stripper for dangerous HTML
-    # container elements (script/iframe/object/style) and void tags
-    # (embed/meta/base/link) – eliminates O(N^2) regex backtracking
-    # on unclosed tags and handles closing-tag whitespace (</script >).
+    # S1/S2: linear O(N) quote-aware single-pass stripper for dangerous
+    # HTML container elements (script/iframe/object/style) and void tags
+    # (embed/meta/base/link) – handles quoted < or > inside attributes
+    # (e.g. <iframe srcdoc="<script>...">) and closing-tag whitespace.
     all_tags = tuple(block_tags) + tuple(void_tags)
     if not all_tags:
         return text
     block_set = frozenset(block_tags)
     pat = re.compile(
-        r"(?is)<(/?)(" + "|".join(all_tags) + r")(?=[\s/>])[^<>]*>")
+        r"(?is)<(/?)(" + "|".join(all_tags) + r")(?=[\s/>])"
+        + _HTML_ATTRS_PAT + r">")
     out = []
     pos = 0
     active = None
@@ -1379,12 +1395,7 @@ def _strip_html_block_tags(text, block_tags, void_tags=()):
     return "".join(out)
 
 
-def _css_decode(val):
-    # S1/S2: decode HTML entities and CSS backslash escapes (e.g.
-    # \68 ttps:// or &#100;ata:) and strip control chars/whitespace
-    # before checking CSS url() targets.
-    s = html.unescape(val)
-
+def _css_unescape(val):
     def _hex(m):
         try:
             cp = int(m.group(1), 16)
@@ -1392,8 +1403,15 @@ def _css_decode(val):
         except Exception:
             return ""
 
-    s = _CSS_HEX_ESC_RE.sub(_hex, s)
-    s = re.sub(r"\\([^\r\n\f0-9a-fA-F])", r"\1", s)
+    s = _CSS_HEX_ESC_RE.sub(_hex, val)
+    return re.sub(r"\\([^\r\n\f0-9a-fA-F])", r"\1", s)
+
+
+def _css_decode(val):
+    # S1/S2: decode HTML entities and CSS backslash escapes (e.g.
+    # \68 ttps:// or &#100;ata:) and strip control chars/whitespace
+    # before checking CSS url() targets.
+    s = _css_unescape(html.unescape(val))
     return re.sub(r"[\x00-\x20]+", "", s).strip("\"'")
 
 
@@ -1416,11 +1434,96 @@ def _css_clean_urls(css_text):
     return _CSS_URL_RE.sub(_sub, css_text)
 
 
+def _sanitize_css_text(css_text):
+    # S1/S2: strip CSS comments and decode CSS backslash escapes BEFORE
+    # neutralizing url(), image-set(), @import and expression(), so
+    # obfuscations like \75rl(...), u/*c*/rl(...) or -webkit-image-set()
+    # cannot sneak remote or local-file references past the filter.
+    s = re.sub(r"/\*[\s\S]*?(?:\*/|$)", " ", css_text)
+    s = _css_unescape(s)
+    s = _css_clean_urls(s)
+
+    def _clean_imgset(m):
+        blk = m.group(0)
+        low = re.sub(r"[\x00-\x20]+", "", blk).lower()
+        if _EML_BAD_URI_RE.search(low) or re.search(r"[\"'][^\"']*[\"']", blk):
+            return "none"
+        return blk
+
+    s = _CSS_IMGSET_RE.sub(_clean_imgset, s)
+    s = re.sub(r"(?is)@import[^;<>]*(?:;|$)", " ", s)
+    s = re.sub(r"(?is)\bexpression\s*\([^()]*\)", "none", s)
+    return s
+
+
+_ATTR_VAL_PAT = r"(?:\"([^\"]*)\"|'([^']*)'|([^\s\"'>][^\s>]*))"
+
+
+def _unpack_attr_match(match):
+    attr = match.group(1)
+    if match.group(2) is not None:
+        return attr, '"', match.group(2)
+    if match.group(3) is not None:
+        return attr, "'", match.group(3)
+    return attr, '"', match.group(4)
+
+
+def _sanitize_style_attr(match):
+    if match.group(1) is not None:
+        quote, val = '"', match.group(1)
+    elif match.group(2) is not None:
+        quote, val = "'", match.group(2)
+    else:
+        quote, val = '"', match.group(3)
+    raw_val = html.unescape(val)
+    cleaned = _sanitize_css_text(raw_val)
+    return "style=%s%s%s" % (quote, html.escape(cleaned, quote=True), quote)
+
+
+def _md_href_clean(match):
+    attr, quote, val = _unpack_attr_match(match)
+    decoded = re.sub(r"[\x00-\x20]+", "", html.unescape(val))
+    if _MD_BAD_HREF_RE.match(decoded):
+        return "%s=%s%s" % (attr, quote, quote)
+    return match.group(0)
+
+
+def _md_img_src_clean(match):
+    attr, quote, val = _unpack_attr_match(match)
+    decoded = re.sub(r"[\x00-\x20]+", "", html.unescape(val))
+    low = decoded.lower()
+    if low.startswith("data:"):
+        if _EML_SAFE_DATA_IMG_RE.match(low):
+            return match.group(0)
+        return "%s=%s%s" % (attr, quote, quote)
+    if _MD_BAD_IMG_SRC_RE.match(low):
+        return "%s=%s%s" % (attr, quote, quote)
+    return match.group(0)
+
+
+def _strip_event_handlers(text):
+    # S1/S2: defense-in-depth removal of inline on* JS event handler
+    # attributes inside HTML tags without touching quoted attribute
+    # values or prose text.
+    def _clean_tag(m):
+        tag = m.group(0)
+        return re.sub(
+            r"(?is)\"[^\"]*\"|'[^']*'"
+            r"|([\s/]+)(on[a-z]+)\s*=\s*"
+            r"(?:\"[^\"]*\"|'[^']*'|[^\s\"'>][^\s>]*)",
+            lambda am: "" if am.group(2) else am.group(0),
+            tag)
+
+    return re.sub(
+        r"(?is)<[a-z][a-z0-9:-]*(?=[\s/])" + _HTML_ATTRS_PAT + r">",
+        _clean_tag, text)
+
+
 def _md_html_sanitize(body):
     # S1: markdown-it runs with html=True for benign inline HTML
     # (kbd, br, details); strip raw elements that could execute
     # scripts, redirect, embed frames/plugins, inject CSS/meta/link
-    # directives, or load file:// subresources outside base_dir.
+    # directives, or load remote/file subresources outside base_dir.
     # Runs in O(N) linear time; fenced/inline code is already escaped.
     text = _strip_html_block_tags(
         body,
@@ -1431,32 +1534,46 @@ def _md_html_sanitize(body):
         r"(?is)<(?:script|iframe|object|style|embed|meta|base|link)"
         r"(?=[\s/]|$)[^<>]*$",
         " ", text)
+    text = _strip_event_handlers(text)
+    # Clean inline style attributes (double/single/unquoted; decodes HTML
+    # entities + CSS escapes)
+    text = re.sub(
+        r"(?is)\bstyle\s*=\s*" + _ATTR_VAL_PAT,
+        _sanitize_style_attr, text)
     text = _css_clean_urls(text)
-    # S1/S4: block file:// and unsafe schemes in non-<img> attributes
-    # (e.g. <source srcset/src>, <svg><image href>, <input src>)
-    # so only the base_dir-checked <img src> path can load local files.
+    # S1/S4: block remote/file/unsafe schemes in subresource & form attrs
     text = re.sub(
-        r"(?is)\b(srcset|poster|background|xlink:href)\s*=\s*"
-        r"([\"'])([^\"']*)\2",
-        _eml_attr_clean, text)
-    text = re.sub(
-        r"(?is)\b(srcset|poster|background|xlink:href)\s*=\s*"
-        r"()([^\s\"'<>]+)",
+        r"(?is)\b(srcset|poster|background|xlink:href|action|formaction"
+        r"|ping)\s*=\s*" + _ATTR_VAL_PAT,
         _eml_attr_clean, text)
 
     def _subres_tag(m):
-        tag = m.group(0)
-        tag = re.sub(
-            r"(?is)\b(src|href)\s*=\s*([\"'])([^\"']*)\2",
-            _eml_attr_clean, tag)
-        tag = re.sub(
-            r"(?is)\b(src|href)\s*=\s*()([^\s\"'<>]+)",
-            _eml_attr_clean, tag)
-        return tag
+        return re.sub(
+            r"(?is)\b(src|href)\s*=\s*" + _ATTR_VAL_PAT,
+            _eml_attr_clean, m.group(0))
 
     text = re.sub(
-        r"(?is)<(?:image|source|video|audio|use|feImage|input)\b[^<>]*>",
+        r"(?is)<(?:image|source|video|audio|track|use|feImage|input)"
+        r"(?=[\s/>])" + _HTML_ATTRS_PAT + r">",
         _subres_tag, text)
+
+    def _img_tag(m):
+        return re.sub(
+            r"(?is)\b(src)\s*=\s*" + _ATTR_VAL_PAT,
+            _md_img_src_clean, m.group(0))
+
+    text = re.sub(
+        r"(?is)<img(?=[\s/])" + _HTML_ATTRS_PAT + r">",
+        _img_tag, text)
+
+    def _anchor_tag(m):
+        return re.sub(
+            r"(?is)\b(href)\s*=\s*" + _ATTR_VAL_PAT,
+            _md_href_clean, m.group(0))
+
+    text = re.sub(
+        r"(?is)<(?:a|area)(?=[\s/])" + _HTML_ATTRS_PAT + r">",
+        _anchor_tag, text)
     return text
 
 
@@ -1487,11 +1604,14 @@ def _md_html_shell(body, bg, fg, dark, size_px, extra_css="",
     # scripts run.
     if mermaid or mathjax:
         csp = ("default-src 'none'; script-src previewer-res:; "
+               "object-src 'none'; base-uri 'none'; form-action 'none'; "
                "style-src 'unsafe-inline'; img-src file: data:; "
                "font-src data:")
     else:
-        csp = ("default-src 'none'; style-src 'unsafe-inline'; "
-               "img-src file: data:; font-src data:")
+        csp = ("default-src 'none'; script-src 'none'; object-src 'none'; "
+               "base-uri 'none'; form-action 'none'; "
+               "style-src 'unsafe-inline'; img-src file: data:; "
+               "font-src data:")
     head += ("<meta http-equiv=\"Content-Security-Policy\" "
              "content=\"%s\">" % csp)
     if mermaid:
@@ -1631,11 +1751,12 @@ _EML_SAFE_IMG_MIMES = frozenset((
 _EML_SAFE_DATA_IMG_RE = re.compile(
     r"^data:image/(?:png|jpeg|jpg|gif|webp|bmp|x-icon)\b", re.IGNORECASE)
 _EML_BAD_URI_RE = re.compile(
-    r"(?:https?:|file:|ftp:|javascript:|(?<![a-z0-9+.-])//|data:)",
+    r"(?:https?:|file:|ftp:|javascript:|vbscript:|(?<![a-z0-9+.-])//|data:)",
     re.IGNORECASE)
 _EML_CSP_META = (
     "<meta http-equiv=\"Content-Security-Policy\" "
-    "content=\"default-src 'none'; img-src data:; "
+    "content=\"default-src 'none'; script-src 'none'; object-src 'none'; "
+    "base-uri 'none'; form-action 'none'; img-src data:; "
     "style-src 'unsafe-inline'; font-src data:\">"
 )
 
@@ -1652,6 +1773,13 @@ def _eml_cid_map(msg):
             if not cid:
                 continue
             try:
+                mime = (part.get_content_type()
+                        or "application/octet-stream").strip().lower()
+            except Exception:
+                mime = "application/octet-stream"
+            if mime not in _EML_SAFE_IMG_MIMES:
+                continue
+            try:
                 payload = part.get_payload(decode=True)
             except Exception:
                 payload = None
@@ -1661,10 +1789,6 @@ def _eml_cid_map(msg):
             if total > _EML_CID_TOTAL_CAP:
                 dbg("text/_eml_cid_map: inline cap reached")
                 break
-            try:
-                mime = part.get_content_type() or "application/octet-stream"
-            except Exception:
-                mime = "application/octet-stream"
             cidmap[cid.lower()] = (mime, payload)
     except Exception as e:
         dbg("text/_eml_cid_map: suppressed: %s" % e)
@@ -1673,8 +1797,10 @@ def _eml_cid_map(msg):
 
 def _eml_cid_sub(match, cidmap):
     attr = match.group(1)
-    quote = match.group(2)
-    cid = match.group(3)
+    if match.group(2) is not None:
+        quote, cid = '"', match.group(2)
+    else:
+        quote, cid = "'", match.group(3)
     entry = cidmap.get(cid.strip().lower())
     placeholder = (
         attr + "=" + quote + "data:image/gif;base64,"
@@ -1724,9 +1850,7 @@ def _eml_attr_clean(match):
     # S2: decode HTML entities and strip control characters before
     # inspecting URI schemes so encodings like &#104;ttps:// or
     # protocol-relative //host cannot slip past regex filters.
-    attr = match.group(1)
-    quote = match.group(2) or '"'
-    val = match.group(3)
+    attr, quote, val = _unpack_attr_match(match)
     decoded = re.sub(r"[\x00-\x20]+", "", html.unescape(val))
     low = decoded.lower()
     if low.startswith("data:"):
@@ -1750,29 +1874,39 @@ def _eml_html_sanitize(raw_html, cidmap=None):
         r"(?is)<(?:script|iframe|object|embed|base|link)"
         r"(?=[\s/]|$)[^<>]*$",
         " ", text)
-    text = re.sub(r"(?is)<meta\b[^<>]*http-equiv\b[^<>]*>", " ", text)
+    text = re.sub(
+        r"(?is)<meta(?=[\s/])" + _HTML_ATTRS_PAT + r">",
+        lambda m: " " if re.search(r"(?i)\bhttp-equiv\b", m.group(0))
+        else m.group(0),
+        text)
+    text = _strip_event_handlers(text)
     # 2) inline images: cid: -> data: URIs (safe raster types only;
     # runs before the attribute filter so unsafe cid types never
     # pass through).
     if cidmap:
         text = re.sub(
             r"(?is)\b(src|href|background|poster|srcset|xlink:href|data)"
-            r"\s*=\s*([\"'])cid:([^\"']+)\2",
+            r"\s*=\s*(?:\"cid:([^\"]+)\"|'cid:([^']+)')",
             lambda m: _eml_cid_sub(m, cidmap), text)
     # 3) remote, local, protocol-relative, entity-encoded and unsafe
-    # data: references in HTML attributes (quoted and unquoted).
+    # data: references in HTML attributes (double/single/unquoted).
     # srcset carries SEVERAL candidates – one blocked scheme anywhere
     # empties the whole attribute (B27/S2).
     text = re.sub(
         r"(?is)\b(src|href|background|poster|srcset|action|formaction"
-        r"|xlink:href|data)\s*=\s*([\"'])([^\"']*)\2",
+        r"|ping|xlink:href|data)\s*=\s*" + _ATTR_VAL_PAT,
         _eml_attr_clean, text)
+    # 4) remote/obfuscated CSS in style="..." (double/single/unquoted)
+    # and <style> blocks: strips CSS comments, decodes HTML entities &
+    # CSS hex escapes, neutralizes url(), image-set(), @import and
+    # expression().
     text = re.sub(
-        r"(?is)\b(src|href|background|poster|srcset|action|formaction"
-        r"|xlink:href|data)\s*=\s*()([^\s\"'<>]+)",
-        _eml_attr_clean, text)
-    # 4) remote/obfuscated CSS: url() (decoding HTML entities and CSS
-    # backslash escapes) plus @import statements (B27/S2).
+        r"(?is)\bstyle\s*=\s*" + _ATTR_VAL_PAT,
+        _sanitize_style_attr, text)
+    text = re.sub(
+        r"(?is)(<style(?=[\s/>])" + _HTML_ATTRS_PAT + r">)([\s\S]*?)(</style\s*>|$)",
+        lambda m: m.group(1) + _sanitize_css_text(m.group(2)) + m.group(3),
+        text)
     text = _css_clean_urls(text)
     text = re.sub(r"(?is)@import[^;<>]*(?:;|$)", " ", text)
     return text
@@ -1793,9 +1927,11 @@ def _eml_html_doc(raw_html, extra_css=""):
     # S2: strip HTML comments defensively even if called directly so
     # <!-- <head> --> or <!-- <html> --> can never trap the CSP meta.
     out = re.sub(r"<!--[\s\S]*?(?:-->|$)", " ", raw_html)
-    if re.search(r"(?i)<html[\s>]", out):
-        if re.search(r"(?i)<head\b[^<>]*>", out):
-            out = re.sub(r"(?i)(<head\b[^<>]*>)",
+    head_re = r"(?i)(<head(?=[\s/>])" + _HTML_ATTRS_PAT + r">)"
+    html_re = r"(?i)(<html(?=[\s/>])" + _HTML_ATTRS_PAT + r">)"
+    if re.search(html_re, out):
+        if re.search(head_re, out):
+            out = re.sub(head_re,
                          lambda m: m.group(1) + _EML_CSP_META,
                          out, count=1)
             if re.search(r"(?i)</head\s*>", out):
@@ -1804,7 +1940,7 @@ def _eml_html_doc(raw_html, extra_css=""):
                               out, count=1)
             return out + style
         return re.sub(
-            r"(?i)(<html[^<>]*>)",
+            html_re,
             lambda m: m.group(1) + "<head>" + _EML_CSP_META
             + style + "</head>",
             out, count=1)
@@ -3478,8 +3614,9 @@ def _eml_safe_filename(name):
     # safely below Linux NAME_MAX (255 bytes).
     if not name:
         return None
-    clean = re.sub(r"[\x00-\x1f\x7f\u202a-\u202e\u2066-\u2069]+", "",
-                   str(name))
+    clean = re.sub(
+        r"[\x00-\x1f\x7f-\x9f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]+",
+        "", str(name))
     clean = os.path.basename(clean.replace("\\", "/")).strip()
     if not clean or clean in (".", "..") or "/" in clean or "\\" in clean:
         return None
@@ -4129,7 +4266,13 @@ class TextRendererMixin:
                            .get_request().get_uri()) or ""
                 except Exception:
                     uri = ""
-                if uri.startswith("about:blank"):
+                # S3: NEW_WINDOW_ACTION is never permitted; only the
+                # initial about:blank document load and same-document
+                # #fragment jumps are allowed.
+                is_nav = (decision_type
+                          == WebKit2.PolicyDecisionType.NAVIGATION_ACTION)
+                uri_no_frag = (uri or "").split("#", 1)[0]
+                if is_nav and uri_no_frag == "about:blank":
                     try:
                         decision.use()
                     except Exception as e:
@@ -5424,7 +5567,7 @@ class TextRendererMixin:
         return False
 
 
-PREVIEWER_VERSION = "1.24.9"
+PREVIEWER_VERSION = "1.24.11"
 dbg("previewer_render_text %s loaded (F31: text/markdown/EML/e-book/font; "
     "F7: vCard contact card; F44: syntax highlighting via source_path; "
     "F8: CSV table; F6: SQLite overview; F52: ICS events; "

@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """
 nemo-previewer-ng
-previewer_render_docs.py – Version 1.24.9
+previewer_render_docs.py – Version 1.24.11
 
 Document renderers: PDF as scrollable pages, office documents
 via LibreOffice background conversion with caching.
@@ -12,6 +12,10 @@ import os
 import sys
 import hashlib
 import shutil
+import signal
+import subprocess
+import time
+import urllib.parse
 import zipfile
 import re
 import tempfile
@@ -671,6 +675,100 @@ class DocsRendererMixin:
 
     # --- Office: sharp preview via LibreOffice ------------------------------
 
+    _OFFICE_TIMEOUT_SEC = 45.0          # S8: hard timeout per soffice job
+    _OFFICE_POLL_MS = 150               # S8: non-blocking child poll cadence
+    _OFFICE_KILL_GRACE_SEC = 2.0        # S8: SIGTERM -> SIGKILL grace period
+
+    @staticmethod
+    def _soffice_profile_uri(profile_dir):
+        # S8: isolated per-job UserInstallation URI so conversions never
+        # collide with an open LibreOffice window or read/mutate the real
+        # user profile.
+        raw = os.fsencode(os.path.abspath(profile_dir))
+        quoted = urllib.parse.quote_from_bytes(
+            b"/" + raw.lstrip(b"/"), safe=b"/")
+        return "file://%s" % quoted
+
+    @classmethod
+    def _soffice_argv(cls, path, outdir, profile_dir):
+        return [
+            SOFFICE,
+            "-env:UserInstallation=%s"
+            % cls._soffice_profile_uri(profile_dir),
+            "--headless",
+            "--invisible",
+            "--nocrashreport",
+            "--nodefault",
+            "--nofirststartwizard",
+            "--nologo",
+            "--norestore",
+            "--nolockcheck",
+            "--convert-to", "pdf",
+            "--outdir", outdir,
+            os.path.abspath(path),
+        ]
+
+    @staticmethod
+    def _kill_proc_group(proc, sig):
+        try:
+            os.killpg(proc.pid, sig)
+        except Exception:
+            try:
+                if sig == signal.SIGKILL:
+                    proc.kill()
+                else:
+                    proc.terminate()
+            except Exception:
+                pass
+
+    def _spawn_soffice_job(self, path, prefix, done_cb):
+        if not os.path.isfile(path):
+            raise ValueError("not a regular file")
+        tmpdir = tempfile.mkdtemp(prefix=prefix)
+        profile_dir = os.path.join(tmpdir, "profile")
+        out_pdf = os.path.join(
+            tmpdir, os.path.splitext(os.path.basename(path))[0] + ".pdf")
+        try:
+            proc = subprocess.Popen(
+                self._soffice_argv(path, tmpdir, profile_dir),
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+                close_fds=True,
+            )
+        except Exception:
+            shutil.rmtree(tmpdir, ignore_errors=True)
+            raise
+        deadline = time.monotonic() + self._OFFICE_TIMEOUT_SEC
+        state = {"kill_at": None, "timed_out": False}
+
+        def _poll():
+            rc = proc.poll()
+            if rc is not None:
+                done_cb(proc.pid, rc, (path, tmpdir, out_pdf, state["timed_out"]))
+                return False
+            now = time.monotonic()
+            destroyed = getattr(self, "_destroyed", False)
+            if destroyed or now >= deadline:
+                if state["kill_at"] is None:
+                    state["timed_out"] = not destroyed
+                    self._kill_proc_group(proc, signal.SIGTERM)
+                    state["kill_at"] = now + self._OFFICE_KILL_GRACE_SEC
+                elif now >= state["kill_at"]:
+                    self._kill_proc_group(proc, signal.SIGKILL)
+                    try:
+                        proc.wait(timeout=1.0)
+                    except Exception:
+                        pass
+                    done_cb(proc.pid, -signal.SIGKILL,
+                            (path, tmpdir, out_pdf, state["timed_out"]))
+                    return False
+            return True
+
+        GLib.timeout_add(self._OFFICE_POLL_MS, _poll)
+        return proc.pid
+
     # → REF DOC-DOC-16
     def _office_cached_pdf(self, path):
         try:
@@ -698,29 +796,17 @@ class DocsRendererMixin:
         if path in self._office_failed:
             return          # already failed – no endless retries
         self._office_job = path
-        tmpdir = tempfile.mkdtemp(prefix="previewer-office-")
-        out_pdf = os.path.join(
-            tmpdir, os.path.splitext(os.path.basename(path))[0] + ".pdf")
         try:
-            pid = GLib.spawn_async(
-                [SOFFICE, "--headless", "--convert-to", "pdf",
-                 "--outdir", tmpdir, path],
-                flags=GLib.SpawnFlags.SEARCH_PATH
-                | GLib.SpawnFlags.DO_NOT_REAP_CHILD
-                | GLib.SpawnFlags.STDOUT_TO_DEV_NULL
-                | GLib.SpawnFlags.STDERR_TO_DEV_NULL)[0]
+            self._spawn_soffice_job(
+                path, "previewer-office-", self._office_job_done)
         except Exception as exc:
             dbg("LibreOffice conversion not started (%s): %s"
                 % (path, exc))
-            shutil.rmtree(tmpdir, ignore_errors=True)
             self._office_job = None
-            return
-        GLib.child_watch_add(pid, self._office_job_done,
-                             (path, tmpdir, out_pdf))
 
     # → REF DOC-DOC-19
     def _office_job_done(self, pid, status, data):
-        path, tmpdir, out_pdf = data
+        path, tmpdir, out_pdf, timed_out = data
         self._office_job = None
         # 0.9.1: panel already torn down (window closed, tab gone) –
         # drop the result and just clean up the temp dir.
@@ -728,7 +814,7 @@ class DocsRendererMixin:
             shutil.rmtree(tmpdir, ignore_errors=True)
             return
         try:
-            if os.path.exists(out_pdf):
+            if not timed_out and os.path.exists(out_pdf):
                 cache_ok = False
                 try:
                     # shutil.move instead of os.replace: /tmp often
@@ -756,10 +842,12 @@ class DocsRendererMixin:
                 elif self._path == path:
                     self._render()   # show the sharp page view
             else:
-                # Remember a failed conversion – prevents an
+                # Remember a failed/timed-out conversion – prevents an
                 # endless loop of retry attempts.
                 self._office_fail(path)
-                if self._path == path:
+                if timed_out:
+                    dbg("LibreOffice conversion timed out (%s)" % path)
+                elif self._path == path:
                     dbg("LibreOffice conversion without result "
                         "(status %s) – thumbnail stays" % status)
                     dbg("Hint: LibreOffice component packages "
@@ -782,9 +870,7 @@ class DocsRendererMixin:
     def _print_document(self, path):
         # F77: print button – the GTK print dialog opens for the
         # LibreOffice PDF of the office file: cached PDF first,
-        # else ONE background conversion (own job, respects a
-        # running preview conversion – two soffice instances
-        # share the user profile).
+        # else ONE background conversion (isolated profile, S8).
         # F80/1.9.0: a PDF file prints directly – poppler only,
         # no LibreOffice hop.
         is_pdf = path.lower().endswith(".pdf")
@@ -803,56 +889,47 @@ class DocsRendererMixin:
             return
         self._print_job = path
         self._btn_print.set_sensitive(False)
-        tmpdir = tempfile.mkdtemp(prefix="previewer-print-")
-        out_pdf = os.path.join(
-            tmpdir, os.path.splitext(os.path.basename(path))[0] + ".pdf")
         try:
-            pid = GLib.spawn_async(
-                [SOFFICE, "--headless", "--convert-to", "pdf",
-                 "--outdir", tmpdir, path],
-                flags=GLib.SpawnFlags.SEARCH_PATH
-                | GLib.SpawnFlags.DO_NOT_REAP_CHILD
-                | GLib.SpawnFlags.STDOUT_TO_DEV_NULL
-                | GLib.SpawnFlags.STDERR_TO_DEV_NULL)[0]
+            self._spawn_soffice_job(
+                path, "previewer-print-", self._print_job_done)
         except Exception as exc:
             dbg("Print conversion not started (%s): %s" % (path, exc))
-            shutil.rmtree(tmpdir, ignore_errors=True)
             self._print_job = None
             self._btn_print.set_sensitive(True)
-            return
-        GLib.child_watch_add(pid, self._print_job_done,
-                             (path, tmpdir, out_pdf))
 
     # → REF DOC-PRINT-1
     def _print_job_done(self, pid, status, data):
-        path, tmpdir, out_pdf = data
+        path, tmpdir, out_pdf, timed_out = data
         self._print_job = None
         if not getattr(self, "_destroyed", False):
             self._btn_print.set_sensitive(True)
-        if getattr(self, "_destroyed", False):
-            shutil.rmtree(tmpdir, ignore_errors=True)
-            return
-        if not os.path.exists(out_pdf):
-            dbg("Print conversion without result (status %s): %s"
-                % (status, path))
-            if self._path == path:
-                pack_hint(self._content, _(
-                    "Could not convert the document for printing."))
-            return
         try:
-            # Same cache as the preview – the sharp page view and
-            # the print share one conversion per file version.
-            shutil.move(out_pdf, office_cache_path(path))
-            office_cache_evict()
-        except Exception as exc:
-            dbg("Print cache write failed: %s" % exc)
+            if getattr(self, "_destroyed", False):
+                return
+            if timed_out or not os.path.exists(out_pdf):
+                if timed_out:
+                    dbg("Print conversion timed out: %s" % path)
+                else:
+                    dbg("Print conversion without result (status %s): %s"
+                        % (status, path))
+                if self._path == path:
+                    pack_hint(self._content, _(
+                        "Could not convert the document for printing."))
+                return
+            try:
+                # Same cache as the preview – the sharp page view and
+                # the print share one conversion per file version.
+                shutil.move(out_pdf, office_cache_path(path))
+                office_cache_evict()
+            except Exception as exc:
+                dbg("Print cache write failed: %s" % exc)
+                if self._path == path:
+                    self._print_pdf(path, out_pdf)
+                return
             if self._path == path:
-                self._print_pdf(path, out_pdf)
+                self._print_pdf(path, office_cache_path(path))
+        finally:
             shutil.rmtree(tmpdir, ignore_errors=True)
-            return
-        shutil.rmtree(tmpdir, ignore_errors=True)
-        if self._path == path:
-            self._print_pdf(path, office_cache_path(path))
 
     # → REF DOC-PRINT-1
     def _print_pdf(self, path, pdf):
@@ -925,7 +1002,7 @@ class DocsRendererMixin:
         page.render_for_printing(cr)
 
 
-PREVIEWER_VERSION = "1.24.9"
+PREVIEWER_VERSION = "1.24.11"
 dbg("previewer_render_docs %s loaded (F31: PDF/office renderer; "
     "page caps and LibreOffice cache stay)"
     % PREVIEWER_VERSION)

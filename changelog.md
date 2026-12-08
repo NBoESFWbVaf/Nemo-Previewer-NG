@@ -9,6 +9,26 @@ All notable changes to the Nemo Previewer are documented in this file. Format: [
 - Repo cleanup (user decision): the flat module copies in the repository root are gone – the seven `previewer_*.py` modules, `REFERENCE.md` and `po/de.po` live only in the subfolder `nemo-previewer-modules/`, as in the 1.0.0 release tree. The root keeps the entry point `previewer.py`, the docs and the pot file. The INSTALL copy steps now source the modules and the translation catalog from the subfolder (they had referenced root paths that the 1.0.0 tree no longer had). No code change, no version bump – the deployment layout is untouched.
 - Repo cleanup (user decision, follow-up): the two unused duplicate copies `previewer_render_select.py` and `previewer_render_util.py` in `nemo-previewer-modules/` are gone. They were byte-identical leftovers of the module-split era, imported by nothing (the code imports `previewer_select` and `previewer_util`); both were verified byte-identical to the current 1.19.3 modules immediately before deletion, so nothing newer was lost. The real modules are untouched. No code change, no version bump – the deployment layout is untouched.
 
+## \[1.24.11\] – 2026-12-08
+
+### Fixed
+
+- S1–S8 re-audit hardening (`previewer_render_text.py`):
+  - Replace tag attribute matching with a deterministic O(N) HTML5-aware pattern (`_HTML_ATTRS_PAT`) that handles quoted `<`/`>` (e.g. `<iframe srcdoc="<script>...">`, `<meta data-x=">">`, `<head data-x=">">`), unquoted attribute values containing quotes (`<script foo=a"b>`), and slash-separated attributes (`<style/type=...>`, `<head/...>`, `<meta/...>`) without catastrophic regex backtracking.
+  - Fix opposite-quote-inside-attribute matching across S1, S2 and S4 (`_ATTR_VAL_PAT`), neutralize inline `on*` event handler attributes inside HTML tags (`_strip_event_handlers`), and support quoted parentheses inside CSS `url()` and `image-set()`, CSS hex/backslash escapes (`\75rl`), CSS comments, HTML-entity-encoded CSS, and unquoted `style=` attributes in both Markdown and EML previews.
+  - Tighten Markdown and EML CSP headers with explicit `script-src`, `object-src 'none'`, `base-uri 'none'` and `form-action 'none'`; block `action`, `formaction`, `ping`, `<track>`, dangerous `<a|area href>` schemes (`javascript:`, `vbscript:`, `data:`, `file:`) and remote/unsafe `<img src>` schemes in Markdown; filter non-whitelisted `cid:` MIME types in `_eml_cid_map` before charging the 24 MB cap.
+  - S3 (`_eml_webview_policy`): unconditionally ignore `NEW_WINDOW_ACTION` and require an exact `about:blank` (plus optional `#fragment`) URI instead of a prefix check.
+  - S4 (`_md_html_extras`, `_eml_safe_filename`): enforce local-path containment on literal `<img>` tags even inside raw HTML `<pre>`/`<code>` blocks, and strip C1 control characters (`\x80–\x9f`) and directional marks (`\u061c`, `\u200e`, `\u200f`) from attachment filenames.
+
+## \[1.24.10\] – 2026-12-07
+
+### Fixed
+
+- S8: harden external tool execution and permission toggling:
+  - `_exiftool_tag_rows` (`previewer_render_media.py`): pass `--` and absolute regular-file path, enforce a 10 s timeout and 512 KB stdout cap, and kill/reap the process group cleanly on timeout or overflow.
+  - LibreOffice conversion (`previewer_render_docs.py`): run `soffice` with an isolated per-job `-env:UserInstallation=file://...` profile, `--invisible --nocrashreport --nodefault --nofirststartwizard --nologo --norestore --nolockcheck`, a 45 s process-group timeout watchdog (`SIGTERM` → `SIGKILL`), and guaranteed `tmpdir` cleanup on print failures/timeouts.
+  - Toolbar actions (`previewer_toolbar.py`): mask added execute bits in `_on_xbit_clicked` to existing read bits (`0600 → 0700`, `0640 → 0750`, `0644 → 0755`), launch executables directly in `_on_run_clicked` via `GLib.spawn_async([abs_path], working_directory=cwd)` without `/bin/bash -c`, pass `cwd` and `abs_path` as positional parameters in `_on_run_terminal_clicked` (`mate-terminal -x`), and close child PIDs via `GLib.spawn_close_pid`.
+
 ## \[1.24.9\] – 2026-12-07
 
 ### Fixed

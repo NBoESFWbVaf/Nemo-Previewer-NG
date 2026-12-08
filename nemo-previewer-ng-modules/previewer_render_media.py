@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """
 nemo-previewer-ng
-previewer_render_media.py – Version 1.24.9
+previewer_render_media.py – Version 1.24.11
 
 Media renderers: images and SVG (EXIF-aware), audio with player
 and seek bar, video info tiles.
@@ -12,10 +12,13 @@ import os
 import sys
 import math
 import re
+import select
 import shutil
+import signal
 import struct
 import subprocess
 import threading
+import time
 import traceback
 
 import gi
@@ -650,19 +653,90 @@ def _tags_table_widget():
     return view, store
 
 
+_EXIFTOOL_TIMEOUT_SEC = 10.0         # S8: hard wall-clock timeout
+_EXIFTOOL_MAX_BYTES = 512 * 1024     # S8: stdout cap (512 KB)
+
+
+def _exiftool_kill_reap(proc):
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except Exception:
+        try:
+            proc.kill()
+        except Exception:
+            pass
+    try:
+        proc.wait(timeout=2.0)
+    except Exception:
+        pass
+
+
 def _exiftool_tag_rows(path):
-    # F61/F50: exiftool lines "Tag : value" split at the FIRST
-    # colon, both sides stripped, 500-row cap for both windows.
+    # F61/F50/S8: exiftool lines "Tag : value" split at the FIRST
+    # colon, both sides stripped, 500-row cap, with `--`, 10 s
+    # timeout and 512 KB stdout cap against hostile files.
     rows = []
+    if not EXIFTOOL or not path or not os.path.isfile(path):
+        return rows
+    capped = False
+    timed_out = False
+    proc = None
     try:
         proc = subprocess.Popen(
-            [EXIFTOOL, path], stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT)
-        out = proc.communicate()[0]
-        text = out.decode("utf-8", "replace")
+            [EXIFTOOL, "--", os.path.abspath(path)],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+            close_fds=True,
+        )
+        chunks = []
+        total = 0
+        deadline = time.monotonic() + _EXIFTOOL_TIMEOUT_SEC
+        fd = proc.stdout.fileno()
+        poller = select.poll()
+        poller.register(fd, select.POLLIN)
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                timed_out = True
+                break
+            events = poller.poll(max(1, int(remaining * 1000)))
+            if not events:
+                timed_out = True
+                break
+            want = min(8192, _EXIFTOOL_MAX_BYTES - total + 1)
+            data = os.read(fd, want)
+            if not data:
+                break
+            if total + len(data) > _EXIFTOOL_MAX_BYTES:
+                chunks.append(data[:_EXIFTOOL_MAX_BYTES - total])
+                total = _EXIFTOOL_MAX_BYTES
+                capped = True
+                break
+            chunks.append(data)
+            total += len(data)
+        text = b"".join(chunks).decode("utf-8", "replace")
+        if capped and text and not text.endswith(("\n", "\r")):
+            nl = text.rfind("\n")
+            text = text[:nl] if nl >= 0 else ""
     except Exception as exc:
         dbg("media/_exiftool_tag_rows: suppressed: %s" % exc)
         text = "exiftool failed: %s" % exc
+    finally:
+        if proc is not None:
+            try:
+                if proc.stdout is not None:
+                    proc.stdout.close()
+            except Exception:
+                pass
+            if timed_out or capped:
+                _exiftool_kill_reap(proc)
+            else:
+                try:
+                    proc.wait(timeout=1.0)
+                except Exception:
+                    _exiftool_kill_reap(proc)
     for line in text.splitlines():
         name, sep, val = line.partition(":")
         if sep:
@@ -671,6 +745,10 @@ def _exiftool_tag_rows(path):
         extra = len(rows) - 500
         rows = rows[:500]
         rows.append(("…", _("(%d more tags – capped)") % extra))
+    elif timed_out and not rows:
+        rows.append(("exiftool:", "timed out"))
+    elif capped or timed_out:
+        rows.append(("…", "…"))
     return rows
 
 
@@ -1922,7 +2000,7 @@ class MediaRendererMixin:
         return btn
 
 
-PREVIEWER_VERSION = "1.24.9"
+PREVIEWER_VERSION = "1.24.11"
 dbg("previewer_render_media %s loaded (F31: image/SVG/audio/video "
     "renderer; F79: Dauerplay toggle; R9/B7 discipline and caps stay)"
     % PREVIEWER_VERSION)

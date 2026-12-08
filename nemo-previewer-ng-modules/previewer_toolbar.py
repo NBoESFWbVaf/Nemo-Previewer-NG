@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """
 nemo-previewer-ng
-previewer_toolbar.py – Version 1.24.9
+previewer_toolbar.py – Version 1.24.11
 
 Panel toolbar and settings window: action bar, preview toggle,
 Ctrl+Alt+P shortcut and all preference widgets.
@@ -11,7 +11,6 @@ Ctrl+Alt+P shortcut and all preference widgets.
 import sys
 import os
 import shutil
-import shlex
 import stat
 
 import gi
@@ -780,12 +779,20 @@ class PreviewToolbarMixin:
             dbg("toolbar/_xbit_candidate: suppressed: %s" % e)
             return False
 
+    @staticmethod
+    def _xbit_add_mask(mode):
+        # S8: only grant execute bits where the corresponding read bit
+        # is already set (0600 -> 0700, 0640 -> 0750, 0644 -> 0755);
+        # never expose private files as group/world-executable.
+        mask = (mode & 0o444) >> 2
+        return mask if mask else 0o100
+
     # → REF TB-DOC-20
     def _on_xbit_clicked(self, button):
-        # F74: toggle ALL execute bits (u/g/o) – a file that stayed
-        # executable through group/other looked unreliable.
+        # F74/S8: remove all execute bits (u/g/o), or add execute bits
+        # masked to existing read bits so private files stay private.
         path = self._path
-        if not path:
+        if not path or not os.path.isfile(path):
             return
         try:
             st = os.stat(path)
@@ -795,9 +802,10 @@ class PreviewToolbarMixin:
                 dbg("toolbar/xbit: %s: x-bits removed (u/g/o)"
                     % os.path.basename(path))
             else:
-                os.chmod(path, mode | 0o111)
-                dbg("toolbar/xbit: %s: x-bits set (u/g/o)"
-                    % os.path.basename(path))
+                xmask = self._xbit_add_mask(mode)
+                os.chmod(path, mode | xmask)
+                dbg("toolbar/xbit: %s: x-bits set (mask 0%o)"
+                    % (os.path.basename(path), xmask))
             self._update_xbit_button()
         except Exception as e:
             dbg("toolbar/_on_xbit_clicked: suppressed: %s" % e)
@@ -878,31 +886,38 @@ class PreviewToolbarMixin:
 
     # → REF TB-RUN-1
     def _on_run_terminal_clicked(self, button):
-        # F93: run the program in a terminal window that stays open:
-        # a trailing "read" waits for Enter after the program ends.
+        # F93/S8: run the program in a terminal window that stays open;
+        # cwd and executable path are passed as positional parameters so
+        # no untrusted path is ever interpolated into shell code.
         path = self._path
         if not path or not os.path.isfile(path):
             return
-        cwd = os.path.dirname(path) or "."
-        script = ("cd " + shlex.quote(cwd) + " || exit 1\n"
-                  + shlex.quote(path) + "\n"
-                  + "s=$?\n"
-                  + "echo\n"
-                  + "echo \"Exit status: $s\"\n"
-                  + "echo \"Press Enter to close ...\"\n"
-                  + "read _\n")
+        abs_path = os.path.abspath(path)
+        if not os.access(abs_path, os.X_OK):
+            return
+        cwd = os.path.dirname(abs_path) or "."
+        script = (
+            'cd -- "$1" || exit 1\n'
+            '"$2"\n'
+            's=$?\n'
+            'echo\n'
+            'echo "Exit status: $s"\n'
+            'echo "Press Enter to close ..."\n'
+            'read _\n'
+        )
         argv = None
         term = ""
         for term, arg in (("x-terminal-emulator", "-e"),
                           ("gnome-terminal", "--"),
-                          ("mate-terminal", "-e"),
+                          ("mate-terminal", "-x"),
                           ("xfce4-terminal", "-x"),
                           ("konsole", "-e"),
                           ("xterm", "-e"),
                           ("tilix", "-e")):
             exe = shutil.which(term)
             if exe:
-                argv = [exe, arg, "/bin/bash", "-c", script]
+                argv = [exe, arg, "/bin/bash", "-c", script,
+                        "--", cwd, abs_path]
                 break
         if argv is None:
             dbg("toolbar/run_terminal: no terminal emulator found")
@@ -910,36 +925,39 @@ class PreviewToolbarMixin:
         try:
             pid = GLib.spawn_async(
                 argv,
+                working_directory=cwd,
                 flags=GLib.SpawnFlags.DO_NOT_REAP_CHILD
                 | GLib.SpawnFlags.STDOUT_TO_DEV_NULL
                 | GLib.SpawnFlags.STDERR_TO_DEV_NULL)[0]
             GLib.child_watch_add(GLib.PRIORITY_DEFAULT, pid,
-                                 lambda *a: None)
+                                 lambda p, *_a: GLib.spawn_close_pid(p))
             dbg("toolbar/run_terminal: %s via %s (pid %s)"
-                % (os.path.basename(path), term, pid))
+                % (os.path.basename(abs_path), term, pid))
         except Exception as e:
             dbg("toolbar/_on_run_terminal_clicked: suppressed: %s" % e)
 
     # → REF TB-RUN-2
     def _on_run_clicked(self, button):
-        # F93: start the program directly (detached, no terminal);
-        # bash cd+exec keeps the file folder as working directory.
+        # F93/S8: start the program directly (detached, no terminal,
+        # no /bin/bash -c shell hop) with working_directory set natively.
         path = self._path
         if not path or not os.path.isfile(path):
             return
-        cwd = os.path.dirname(path) or "."
+        abs_path = os.path.abspath(path)
+        if not os.access(abs_path, os.X_OK):
+            return
+        cwd = os.path.dirname(abs_path) or "."
         try:
             pid = GLib.spawn_async(
-                ["/bin/bash", "-c",
-                 "cd " + shlex.quote(cwd) + " && exec "
-                 + shlex.quote(path)],
+                [abs_path],
+                working_directory=cwd,
                 flags=GLib.SpawnFlags.DO_NOT_REAP_CHILD
                 | GLib.SpawnFlags.STDOUT_TO_DEV_NULL
                 | GLib.SpawnFlags.STDERR_TO_DEV_NULL)[0]
             GLib.child_watch_add(GLib.PRIORITY_DEFAULT, pid,
-                                 lambda *a: None)
+                                 lambda p, *_a: GLib.spawn_close_pid(p))
             dbg("toolbar/run: %s (pid %s)"
-                % (os.path.basename(path), pid))
+                % (os.path.basename(abs_path), pid))
         except Exception as e:
             dbg("toolbar/_on_run_clicked: suppressed: %s" % e)
 
@@ -1058,7 +1076,7 @@ class PreviewToolbarMixin:
             self._btn_archive.hide()
 
 
-PREVIEWER_VERSION = "1.24.9"
+PREVIEWER_VERSION = "1.24.11"
 dbg("previewer_toolbar %s loaded (F29: action bar, settings dialog, "
     "Ctrl+Alt+P shortcut as its own mixin)"
     % PREVIEWER_VERSION)
