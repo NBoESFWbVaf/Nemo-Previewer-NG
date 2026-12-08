@@ -9,6 +9,16 @@ All notable changes to the Nemo Previewer are documented in this file. Format: [
 - Repo cleanup (user decision): the flat module copies in the repository root are gone – the seven `previewer_*.py` modules, `REFERENCE.md` and `po/de.po` live only in the subfolder `nemo-previewer-modules/`, as in the 1.0.0 release tree. The root keeps the entry point `previewer.py`, the docs and the pot file. The INSTALL copy steps now source the modules and the translation catalog from the subfolder (they had referenced root paths that the 1.0.0 tree no longer had). No code change, no version bump – the deployment layout is untouched.
 - Repo cleanup (user decision, follow-up): the two unused duplicate copies `previewer_render_select.py` and `previewer_render_util.py` in `nemo-previewer-modules/` are gone. They were byte-identical leftovers of the module-split era, imported by nothing (the code imports `previewer_select` and `previewer_util`); both were verified byte-identical to the current 1.19.3 modules immediately before deletion, so nothing newer was lost. The real modules are untouched. No code change, no version bump – the deployment layout is untouched.
 
+## \[1.24.15\] – 2026-12-08
+
+### Fixed
+
+- B4: atomic configuration persistence, corrupt INI recovery, and strict value validation/clamping:
+  - `previewer_util.py`: introduce single-source-of-truth config bounds and sanitizers (`CONF_INT_BOUNDS`, `CONF_ENUMS`, `CONF_FONT_SAMPLE_MAX_LEN`, `CONF_ARCHIVE_DIR_MAX_LEN`, `clamp_config_int`, `parse_config_bool`, `sanitize_config_enum`, `sanitize_font_sample_text`, `sanitize_archive_dir`) rejecting booleans, `NaN`/`Inf`, control/C1 characters, relative archive paths, and unbounded sample strings; add defense-in-depth clamping inside `apply_font_size_css`.
+  - `previewer_panel.py` (`_config_load`, `_config_save`, `_config_normalize`, `_config_write_atomic`, `_salvage_config_ini`, `_config_backup_corrupt`): respect absolute `XDG_CONFIG_HOME` when set; replace direct `kf.save_to_file()` with crash-safe, symlink-safe atomic writes (`mkstemp` `0o600` + `fsync` + `os.replace` + best-effort dir `fsync` + guaranteed `.tmp` cleanup on error, plus deterministic GLib-compatible INI fallback when `GLib.KeyFile` is unavailable); harden `_config_load` with TOCTOU-free `O_NONBLOCK` open + `fstat` regular-file check (preventing FIFO/device hangs) and a 64 KB cap; salvage intact `[previewer]` entries from corrupted, truncated, BOM-prefixed, NUL-contaminated, or invalid-UTF-8 INI files, back up non-empty broken configs to `.corrupt`, and rewrite a clean validated file atomically.
+  - `previewer_toolbar.py`: align all eight settings SpinButton adjustments with `CONF_INT_BOUNDS` (fixing the `panel_width` `1600` vs. `2400` mismatch), cap the font sample `Gtk.Entry` length, clamp/sanitize every settings handler, suppress redundant writes on unchanged values, and prevent `None`/invalid `doc_invert` combo IDs from overwriting the active mode.
+  - Defaults (`previewer_util.py`, `previewer_panel.py`, `previewer_toolbar.py`): set default `preview_max_width` to `700` px (`DEFAULT_PREVIEW_MAX_WIDTH`; `0` remains selectable for unlimited) and default `aux_width` (secondary column) to `550` px (`DEFAULT_AUX_WIDTH`).
+
 ## \[1.24.14\] – 2026-12-08
 
 ### Fixed

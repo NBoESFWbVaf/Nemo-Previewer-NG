@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """
 nemo-previewer-ng
-previewer_util.py – Version 1.24.14
+previewer_util.py – Version 1.24.15
 
 Shared helpers and constants: logging and diagnostics, step
 trace, type helpers, pixbuf and byte-reading helpers.
@@ -145,8 +145,10 @@ _ = _TRANSLATION.gettext
 # ------------------------------ Configuration ------------------------------
 # F12: default start width, configurable in the settings window and
 # the keyfile; a dragged width becomes the new start width.
-PANEL_WIDTH = 350          # panel start width in pixels
-PANEL_MIN_WIDTH = 260      # smallest allowed width while dragging
+PANEL_WIDTH = 350                  # panel start width in pixels
+PANEL_MIN_WIDTH = 260              # smallest allowed width while dragging
+DEFAULT_AUX_WIDTH = 550            # secondary column default width (px)
+DEFAULT_PREVIEW_MAX_WIDTH = 700    # preview column default max width (px; 0 = unlimited)
 POLL_MS = 500              # selection polling timer (safety net)
 MAX_TEXT_BYTES = 256 * 1024
 MAX_TEXT_LINES = 2000
@@ -162,6 +164,112 @@ LOG_DIR = os.path.join(
     or os.path.expanduser("~/.local/state"),
     "nemo-previewer-ng")
 LOG_FILE = os.path.join(LOG_DIR, "previewer.log")
+
+# B4: canonical bounds and sanitizers for persisted configuration –
+# shared by _config_load, _config_save, and the settings UI widgets.
+CONF_INT_BOUNDS = {
+    "text_line_spacing": (0, 12),
+    "text_font_size": (0, 28),
+    "meta_font_size": (0, 28),
+    "doc_max_pages": (1, 999),
+    "print_margin_mm": (3, 50),
+    "aux_width": (320, 2000),
+    "preview_max_width": (0, 8000),
+    "panel_width": (PANEL_MIN_WIDTH, 2400),
+}
+CONF_ENUMS = {
+    "markdown_engine": ("markdown-it", "legacy"),
+    "doc_invert": ("auto", "always", "never"),
+}
+CONF_FONT_SAMPLE_MAX_LEN = 200
+CONF_ARCHIVE_DIR_MAX_LEN = 4096
+
+
+def clamp_config_int(key, value, default):
+    # Strictly parse and clamp a numeric config setting to its
+    # canonical [lo, hi] range; rejects bools, NaN/Inf, and garbage.
+    lo, hi = CONF_INT_BOUNDS[key]
+    fallback = max(lo, min(hi, int(default)))
+    if isinstance(value, bool):
+        return fallback
+    if isinstance(value, int):
+        num = value
+    elif isinstance(value, float):
+        if not math.isfinite(value):
+            return fallback
+        num = int(round(value))
+    elif isinstance(value, str):
+        s = value.strip()
+        if not s:
+            return fallback
+        try:
+            num = int(s, 10)
+        except ValueError:
+            return fallback
+    else:
+        return fallback
+    return max(lo, min(hi, num))
+
+
+def parse_config_bool(value, default):
+    # Strictly parse a boolean config setting; unknown values keep default.
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, int) and value in (0, 1):
+        return bool(value)
+    if isinstance(value, str):
+        s = value.strip().lower()
+        if s in ("true", "1", "yes", "on"):
+            return True
+        if s in ("false", "0", "no", "off"):
+            return False
+    return bool(default)
+
+
+def sanitize_config_enum(key, value, default):
+    allowed = CONF_ENUMS[key]
+    if isinstance(value, str):
+        s = value.strip().lower()
+        if s in allowed:
+            return s
+    return default if default in allowed else allowed[0]
+
+
+def sanitize_font_sample_text(value, default):
+    # Strip NUL/control characters, flatten line breaks, and cap length
+    # so malformed config entries cannot stall Cairo waterfall rendering.
+    if not isinstance(value, str):
+        return default
+    cleaned = []
+    for ch in value:
+        code = ord(ch)
+        if ch in ("\r", "\n", "\t"):
+            cleaned.append(" ")
+        elif code < 0x20 or code == 0x7f or 0x80 <= code <= 0x9f:
+            continue
+        else:
+            cleaned.append(ch)
+    out = "".join(cleaned).strip()
+    if len(out) > CONF_FONT_SAMPLE_MAX_LEN:
+        out = out[:CONF_FONT_SAMPLE_MAX_LEN].strip()
+    return out if out else default
+
+
+def sanitize_archive_dir(value):
+    # Accept only bounded absolute directory paths without control chars.
+    if not isinstance(value, str):
+        return ""
+    s = value.strip()
+    if not s or len(s) > CONF_ARCHIVE_DIR_MAX_LEN:
+        return ""
+    for ch in s:
+        code = ord(ch)
+        if code < 0x20 or code == 0x7f or 0x80 <= code <= 0x9f:
+            return ""
+    expanded = os.path.expanduser(s)
+    if not os.path.isabs(expanded):
+        return ""
+    return os.path.normpath(expanded)
 
 
 # ------------------------------- Helpers -----------------------------------
@@ -483,15 +591,17 @@ def apply_font_size_css(text_px, meta_px):
             Gtk.StyleContext.add_provider_for_screen(
                 Gdk.Screen.get_default(), _SIZE_CSS_PROVIDER,
                 Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
-        # B12: remember the text px for effective_text_font.
-        _TEXT_SIZE_PX = int(text_px) if text_px else 0
+        # B4/B12: strictly clamp font sizes before injecting CSS or Pango.
+        t_px = clamp_config_int("text_font_size", text_px, 0)
+        m_px = clamp_config_int("meta_font_size", meta_px, 0)
+        _TEXT_SIZE_PX = t_px
         rules = []
-        if text_px:
+        if t_px:
             rules.append(".%s { font-size: %dpx; }"
-                         % (TEXT_SIZE_CSS_CLASS, int(text_px)))
-        if meta_px:
+                         % (TEXT_SIZE_CSS_CLASS, t_px))
+        if m_px:
             rules.append(".%s { font-size: %dpx; }"
-                         % (META_SIZE_CSS_CLASS, int(meta_px)))
+                         % (META_SIZE_CSS_CLASS, m_px))
         _SIZE_CSS_PROVIDER.load_from_data(
             "\n".join(rules).encode("utf-8"), -1)
     except Exception as e:
@@ -686,5 +796,5 @@ def center_window(win, width):
         dbg("util/center_window: suppressed: %s" % e)
 
 # Version: checked at load time by the entry point (previewer.py).
-PREVIEWER_VERSION = "1.24.14"
+PREVIEWER_VERSION = "1.24.15"
 dbg("previewer_util %s loaded" % PREVIEWER_VERSION)

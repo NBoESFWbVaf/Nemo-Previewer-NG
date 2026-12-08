@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """
 nemo-previewer-ng
-previewer_panel.py – Version 1.24.14
+previewer_panel.py – Version 1.24.15
 
 Panel core: file-type dispatch, preview widgets and configuration;
 inherits the toolbar and renderer mixins and paints the panel
@@ -11,6 +11,7 @@ background.
 
 import email
 import os
+import stat
 import struct
 import sys
 import tempfile
@@ -40,6 +41,12 @@ from previewer_util import (
     debug_log_active,
     debug_log_cleanup,
     PANEL_WIDTH, PANEL_MIN_WIDTH,
+    DEFAULT_AUX_WIDTH, DEFAULT_PREVIEW_MAX_WIDTH,
+    clamp_config_int,
+    parse_config_bool,
+    sanitize_config_enum,
+    sanitize_font_sample_text,
+    sanitize_archive_dir,
     query_file_info,
     pick_icon,
     human_size,
@@ -108,10 +115,17 @@ _SHEBANG_LANGS = {
 # B11: SQLite dispatch gate – the .db ending alone proves nothing.
 _SQLITE_MAGIC = b"SQLite format 3\x00"
 
-# F12: configuration of the preview column – GLib-native INI
-# format, no extra dependency; created on first save.
-CONF_DIR = os.path.expanduser("~/.config/nemo-previewer-ng")
+# F12/B4: configuration of the preview column – GLib-native INI
+# format, respecting XDG_CONFIG_HOME when set to an absolute path.
+_XDG_CONFIG_HOME = os.environ.get("XDG_CONFIG_HOME", "").strip()
+CONF_DIR = os.path.join(
+    _XDG_CONFIG_HOME if (_XDG_CONFIG_HOME and os.path.isabs(_XDG_CONFIG_HOME))
+    else os.path.expanduser("~/.config"),
+    "nemo-previewer-ng")
 CONF_FILE = os.path.join(CONF_DIR, "nemo-previewer-ng.conf")
+# B4: hard byte cap for reading the config file (prevents OOM/freeze on
+# corrupt or accidentally replaced files).
+_CONF_MAX_BYTES = 64 * 1024
 
 # F2: heavy renderers wait this many ms of selection quiet before
 # they start – fast browsing never fires a render it drops anyway.
@@ -125,6 +139,133 @@ try:
     _KEYFILE_FLAGS_NONE = GLib.KeyFileFlags.NONE
 except AttributeError:
     _KEYFILE_FLAGS_NONE = 0
+
+
+def _conf_escape_str(value):
+    # GLib KeyFile string escaping for fallback INI serialization.
+    s = str(value).replace("\\", "\\\\").replace("\n", "\\n")
+    s = s.replace("\r", "\\r").replace("\t", "\\t")
+    if s.startswith(" "):
+        s = "\\s" + s[1:]
+    return s
+
+
+def _conf_unescape_str(value):
+    # GLib KeyFile string unescaping for corrupt-INI salvage recovery.
+    out = []
+    i = 0
+    n = len(value)
+    while i < n:
+        ch = value[i]
+        if ch == "\\" and i + 1 < n:
+            nxt = value[i + 1]
+            if nxt == "s":
+                out.append(" ")
+            elif nxt == "n":
+                out.append("\n")
+            elif nxt == "t":
+                out.append("\t")
+            elif nxt == "r":
+                out.append("\r")
+            elif nxt == "\\":
+                out.append("\\")
+            else:
+                out.append(nxt)
+            i += 2
+        else:
+            out.append(ch)
+            i += 1
+    return "".join(out)
+
+
+def _format_config_ini(values):
+    # Deterministic GLib-compatible INI serializer (used when GLib.KeyFile
+    # is unavailable or its to_data() cannot be invoked).
+    lines = ["[previewer]"]
+    for key, val in values:
+        if isinstance(val, bool):
+            lines.append("%s=%s" % (key, "true" if val else "false"))
+        elif isinstance(val, int):
+            lines.append("%s=%d" % (key, val))
+        else:
+            lines.append("%s=%s" % (key, _conf_escape_str(val)))
+    return "\n".join(lines) + "\n"
+
+
+def _salvage_config_ini(raw_text):
+    # B4: tolerant line-by-line parser for recovering valid [previewer]
+    # entries from a partially corrupted or truncated config file.
+    if raw_text.startswith("\ufeff"):
+        raw_text = raw_text.lstrip("\ufeff")
+    out = {}
+    in_section = True
+    saw_section = False
+    for line in raw_text.splitlines():
+        s = line.strip()
+        if not s or s.startswith("#") or s.startswith(";"):
+            continue
+        if s.startswith("[") and s.endswith("]"):
+            sec = s[1:-1].strip()
+            saw_section = True
+            in_section = (sec == "previewer")
+            continue
+        if not in_section:
+            continue
+        if "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        k = k.strip()
+        if not k:
+            continue
+        if saw_section or k not in out:
+            out[k] = _conf_unescape_str(v.strip())
+    return out
+
+
+def _config_write_atomic(conf_file, text):
+    # B4: crash-safe, symlink-safe atomic write via mkstemp (0o600,
+    # O_CREAT|O_EXCL) + fsync + os.replace in the target directory.
+    conf_dir = os.path.dirname(os.path.abspath(conf_file))
+    os.makedirs(conf_dir, mode=0o700, exist_ok=True)
+    data = text.encode("utf-8")
+    fd, tmp_path = tempfile.mkstemp(
+        prefix=".nemo-previewer-ng.", suffix=".tmp", dir=conf_dir)
+    fd_owned = True
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fd_owned = False
+            fh.write(data)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_path, conf_file)
+        try:
+            dir_fd = os.open(conf_dir, os.O_RDONLY)
+            try:
+                os.fsync(dir_fd)
+            finally:
+                os.close(dir_fd)
+        except OSError:
+            pass
+    except Exception:
+        if fd_owned:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
+
+
+def _config_backup_corrupt(conf_file):
+    # B4: preserve a broken config file alongside the recovered one in
+    # O(1) without reading unbounded content into memory.
+    try:
+        os.replace(conf_file, conf_file + ".corrupt")
+    except OSError as e:
+        dbg("panel/_config_backup_corrupt: suppressed: %s" % e)
 
 
 # → REF PAN-DOC-1
@@ -295,7 +436,7 @@ class PreviewPanel(PreviewToolbarMixin, MediaRendererMixin, DocsRendererMixin,
         self._conf_text_line_spacing = 0
         # F69: font sizes in px – default = the detected system font
         # size; 0 stays selectable as the explicit theme font.
-        sys_px = system_font_size_px()
+        sys_px = clamp_config_int("text_font_size", system_font_size_px(), 0)
         self._conf_text_font_size = sys_px
         self._conf_meta_font_size = sys_px
         # F12 part 3: document cap configurable – limit PDF/office
@@ -322,10 +463,10 @@ class PreviewPanel(PreviewToolbarMixin, MediaRendererMixin, DocsRendererMixin,
         # opens for the settings and the more views); the settings
         # spin button is the only place that changes it – manual
         # divider drags still win for the session (1.2.1).
-        self._conf_aux_width = 520
+        self._conf_aux_width = DEFAULT_AUX_WIDTH
         # F94: maximum preview width (px) – the divider cannot drag
         # the column past it; 0 keeps the column unlimited.
-        self._conf_preview_max_width = 0
+        self._conf_preview_max_width = DEFAULT_PREVIEW_MAX_WIDTH
         # F12 part 3: marker – is the CURRENT preview a PDF/office
         # page view? Cap changes then apply immediately.
         self._last_docview = False
@@ -1747,7 +1888,7 @@ class PreviewPanel(PreviewToolbarMixin, MediaRendererMixin, DocsRendererMixin,
         if manual:
             new_w = min(max(manual, 320), self._aux_max_width())
         else:
-            new_w = min(max(getattr(self, "_conf_aux_width", 520),
+            new_w = min(max(getattr(self, "_conf_aux_width", DEFAULT_AUX_WIDTH),
                             mn + 32, nat + 32),
                         self._aux_max_width())
         extra = new_w + self._aux_handle_px()
@@ -1906,213 +2047,275 @@ class PreviewPanel(PreviewToolbarMixin, MediaRendererMixin, DocsRendererMixin,
             dbg("Open failed: %s" % e)
 
     # → REF PAN-DOC-27
+    def _config_normalize(self):
+        # B4: enforce canonical types, bounds, and string sanitization
+        # across all 20 settings so no code path can hold or persist
+        # invalid values.
+        default_sample = _(_FONT_SAMPLE_TEXT)
+        self._conf_show_at_start = bool(self._conf_show_at_start)
+        self._conf_folder_contents = bool(self._conf_folder_contents)
+        self._conf_font_sample_text = sanitize_font_sample_text(
+            self._conf_font_sample_text, default_sample)
+        self._conf_archive_dir = sanitize_archive_dir(self._conf_archive_dir)
+        self._conf_text_linenumbers = bool(self._conf_text_linenumbers)
+        self._conf_text_syntax = bool(self._conf_text_syntax)
+        self._conf_markdown_engine = sanitize_config_enum(
+            "markdown_engine", self._conf_markdown_engine, "markdown-it")
+        self._conf_text_line_spacing = clamp_config_int(
+            "text_line_spacing", self._conf_text_line_spacing, 0)
+        self._conf_text_font_size = clamp_config_int(
+            "text_font_size", self._conf_text_font_size, 0)
+        self._conf_meta_font_size = clamp_config_int(
+            "meta_font_size", self._conf_meta_font_size, 0)
+        self._conf_doc_page_limit = bool(self._conf_doc_page_limit)
+        self._conf_doc_max_pages = clamp_config_int(
+            "doc_max_pages", self._conf_doc_max_pages, 20)
+        self._conf_doc_invert = sanitize_config_enum(
+            "doc_invert", self._conf_doc_invert, "auto")
+        self._conf_print_margin_mm = clamp_config_int(
+            "print_margin_mm", self._conf_print_margin_mm, 15)
+        self._conf_aux_width = clamp_config_int(
+            "aux_width",
+            getattr(self, "_conf_aux_width", DEFAULT_AUX_WIDTH),
+            DEFAULT_AUX_WIDTH)
+        self._conf_preview_max_width = clamp_config_int(
+            "preview_max_width",
+            getattr(self, "_conf_preview_max_width",
+                    DEFAULT_PREVIEW_MAX_WIDTH),
+            DEFAULT_PREVIEW_MAX_WIDTH)
+        self._panel_width = clamp_config_int(
+            "panel_width", self._panel_width, PANEL_WIDTH)
+        self._conf_mermaid_render = bool(self._conf_mermaid_render)
+        self._conf_mathjax_render = bool(self._conf_mathjax_render)
+        self._conf_debug_log = bool(self._conf_debug_log)
+
+    def _apply_config_values(self, get_raw, get_str):
+        # B4: single validation & clamping pass shared by GLib.KeyFile
+        # loading and corrupt-INI salvage recovery.
+        bool_specs = (
+            ("show_at_start", "_conf_show_at_start"),
+            ("folder_contents", "_conf_folder_contents"),
+            ("text_line_numbers", "_conf_text_linenumbers"),
+            ("text_syntax", "_conf_text_syntax"),
+            ("doc_page_limit", "_conf_doc_page_limit"),
+            ("mermaid_render", "_conf_mermaid_render"),
+            ("mathjax_render", "_conf_mathjax_render"),
+            ("debug_log", "_conf_debug_log"),
+        )
+        for key, attr in bool_specs:
+            val = get_raw(key)
+            if val is not None:
+                setattr(self, attr, parse_config_bool(val, getattr(self, attr)))
+
+        int_specs = (
+            ("text_line_spacing", "_conf_text_line_spacing"),
+            ("text_font_size", "_conf_text_font_size"),
+            ("meta_font_size", "_conf_meta_font_size"),
+            ("doc_max_pages", "_conf_doc_max_pages"),
+            ("print_margin_mm", "_conf_print_margin_mm"),
+            ("aux_width", "_conf_aux_width"),
+            ("preview_max_width", "_conf_preview_max_width"),
+            ("panel_width", "_panel_width"),
+        )
+        for key, attr in int_specs:
+            val = get_raw(key)
+            if val is not None:
+                setattr(self, attr,
+                        clamp_config_int(key, val, getattr(self, attr)))
+
+        enum_specs = (
+            ("markdown_engine", "_conf_markdown_engine"),
+            ("doc_invert", "_conf_doc_invert"),
+        )
+        for key, attr in enum_specs:
+            val = get_str(key)
+            if val is not None:
+                setattr(self, attr,
+                        sanitize_config_enum(key, val, getattr(self, attr)))
+
+        sample = get_str("font_sample_text")
+        if sample is not None:
+            self._conf_font_sample_text = sanitize_font_sample_text(
+                sample, self._conf_font_sample_text)
+
+        arch = get_str("archive_dir")
+        if arch is not None:
+            self._conf_archive_dir = sanitize_archive_dir(arch)
+
     def _config_load(self):
-        if _KEYFILE_CLS is None:
-            dbg("GLib.KeyFile missing – config "
-                "stays on defaults")
-            return
+        # B4: TOCTOU-free bounded load (O_NONBLOCK + fstat) with
+        # corrupt/truncated INI recovery and strict value clamping.
+        open_flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0)
         try:
-            kf = _KEYFILE_CLS()
-            kf.load_from_file(CONF_FILE, _KEYFILE_FLAGS_NONE)
+            fd = os.open(CONF_FILE, open_flags)
+        except FileNotFoundError:
+            self._config_normalize()
+            return
+        except OSError as e:
+            dbg("panel/_config_load: open failed: %s" % e)
+            self._config_normalize()
+            return
+
+        oversized = False
+        raw = None
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                dbg("panel/_config_load: ignoring non-regular config file")
+                self._config_normalize()
+                return
+            if st.st_size > _CONF_MAX_BYTES:
+                dbg("panel/_config_load: oversized config (%d bytes), "
+                    "recovering defaults" % st.st_size)
+                oversized = True
+            else:
+                with os.fdopen(fd, "rb") as fh:
+                    fd = -1
+                    raw = fh.read(_CONF_MAX_BYTES + 1)
+                if len(raw) > _CONF_MAX_BYTES:
+                    dbg("panel/_config_load: config grew past cap, recovering")
+                    oversized = True
+        except OSError as e:
+            dbg("panel/_config_load: read failed: %s" % e)
+            self._config_normalize()
+            return
+        finally:
+            if fd >= 0:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+
+        if oversized:
+            self._config_normalize()
+            _config_backup_corrupt(CONF_FILE)
+            self._config_save()
+            return
+
+        corrupt = False
+        kf = None
+        salvaged = None
+
+        if len(raw) == 0:
+            corrupt = True
+            salvaged = {}
+        elif b"\x00" in raw:
+            corrupt = True
+            salvaged = _salvage_config_ini(
+                raw.replace(b"\x00", b"").decode("utf-8", errors="ignore"))
+        else:
             try:
-                self._conf_show_at_start = kf.get_boolean(
-                    "previewer", "show_at_start")
-            except Exception as e:
-                dbg("panel/_config_load: suppressed: %s" % e)
-            # F48: folder contents list on/off.
-            try:
-                self._conf_folder_contents = kf.get_boolean(
-                    "previewer", "folder_contents")
-            except Exception as e:
-                dbg("panel/_config_load: suppressed: %s" % e)
-            # F12: waterfall sample text of the font preview.
-            try:
-                t = kf.get_string("previewer", "font_sample_text")
-                if t and t.strip():
-                    self._conf_font_sample_text = t
-            except Exception as e:
-                dbg("panel/_config_load: suppressed: %s" % e)
-            # F81: archive folder for the archive button.
-            try:
-                t = kf.get_string("previewer", "archive_dir")
-                if t is not None:
-                    self._conf_archive_dir = t
-            except Exception as e:
-                dbg("panel/_config_load: suppressed: %s" % e)
-            try:
-                self._conf_text_linenumbers = kf.get_boolean(
-                    "previewer", "text_line_numbers")
-            except Exception as e:
-                dbg("panel/_config_load: suppressed: %s" % e)
-            # F44: syntax highlighting on/off.
-            try:
-                self._conf_text_syntax = kf.get_boolean(
-                    "previewer", "text_syntax")
-            except Exception as e:
-                dbg("panel/_config_load: suppressed: %s" % e)
-            # F67: Markdown engine switch ("markdown-it"/"legacy").
-            try:
-                t = kf.get_string("previewer", "markdown_engine")
-                if t in ("markdown-it", "legacy"):
-                    self._conf_markdown_engine = t
-            except Exception as e:
-                dbg("panel/_config_load: suppressed: %s" % e)
-            # F25: extra line spacing in text previews (px, 0–12).
-            try:
-                ls = kf.get_integer("previewer", "text_line_spacing")
-                if 0 <= ls <= 12:
-                    self._conf_text_line_spacing = int(ls)
-            except Exception as e:
-                dbg("panel/_config_load: suppressed: %s" % e)
-            # F69: font sizes (px, 0 = theme font) – text previews
-            # and info tables.
-            try:
-                ts = kf.get_integer("previewer", "text_font_size")
-                if 0 <= ts <= 28:
-                    self._conf_text_font_size = int(ts)
-            except Exception as e:
-                dbg("panel/_config_load: suppressed: %s" % e)
-            try:
-                ms = kf.get_integer("previewer", "meta_font_size")
-                if 0 <= ms <= 28:
-                    self._conf_meta_font_size = int(ms)
-            except Exception as e:
-                dbg("panel/_config_load: suppressed: %s" % e)
-            # F12 part 3: document cap (PDF/office) – limit on/off
-            # and the maximum page count (1–999).
-            try:
-                self._conf_doc_page_limit = kf.get_boolean(
-                    "previewer", "doc_page_limit")
-            except Exception as e:
-                dbg("panel/_config_load: suppressed: %s" % e)
-            try:
-                p = kf.get_integer("previewer", "doc_max_pages")
-                if 1 <= p <= 999:
-                    self._conf_doc_max_pages = int(p)
-            except Exception as e:
-                dbg("panel/_config_load: suppressed: %s" % e)
-            # F92: dark-mode mode for PDF/Office pages.
-            try:
-                t = kf.get_string("previewer", "doc_invert")
-                if t in ("auto", "always", "never"):
-                    self._conf_doc_invert = t
-            except Exception as e:
-                dbg("panel/_config_load: suppressed: %s" % e)
-            # F87: print margins (mm, 3-50) for the text print paths.
-            try:
-                m = kf.get_integer("previewer", "print_margin_mm")
-                if 3 <= m <= 50:
-                    self._conf_print_margin_mm = int(m)
-            except Exception as e:
-                dbg("panel/_config_load: suppressed: %s" % e)
-            # F90: secondary column default width (px, 320-2000).
-            try:
-                w = kf.get_integer("previewer", "aux_width")
-                if 320 <= w <= 2000:
-                    self._conf_aux_width = int(w)
-            except Exception as e:
-                dbg("panel/_config_load: suppressed: %s" % e)
-            # F94: maximum preview width (px, 0 = unlimited).
-            try:
-                w = kf.get_integer("previewer", "preview_max_width")
-                if 0 <= w <= 8000:
-                    self._conf_preview_max_width = int(w)
-            except Exception as e:
-                dbg("panel/_config_load: suppressed: %s" % e)
-            # F87: Mermaid opt-in for the Markdown preview.
-            try:
-                self._conf_mermaid_render = kf.get_boolean(
-                    "previewer", "mermaid_render")
-            except Exception as e:
-                dbg("panel/_config_load: suppressed: %s" % e)
-            # F89: MathJax opt-in for the Markdown preview.
-            try:
-                self._conf_mathjax_render = kf.get_boolean(
-                    "previewer", "mathjax_render")
-            except Exception as e:
-                dbg("panel/_config_load: suppressed: %s" % e)
-            try:
-                w = kf.get_integer("previewer", "panel_width")
-                if PANEL_MIN_WIDTH <= w <= 2400:
-                    self._panel_width = int(w)
-            except Exception as e:
-                dbg("panel/_config_load: suppressed: %s" % e)
-            # F65: debug logging toggle – mirrors dbg into the log
-            # file; the env var NEMO_PREVIEWER_NG_DEBUG always wins.
-            try:
-                d = kf.get_boolean("previewer", "debug_log")
-                self._conf_debug_log = bool(d)
-            except Exception as e:
-                dbg("panel/_config_load: suppressed: %s" % e)
-            if self._conf_debug_log:
-                set_debug_log(True)
-        except Exception as e:
-            dbg("panel/_config_load: suppressed: %s" % e)
+                text = raw.decode("utf-8")
+            except UnicodeDecodeError as e:
+                dbg("panel/_config_load: invalid UTF-8: %s" % e)
+                corrupt = True
+                salvaged = _salvage_config_ini(
+                    raw.decode("utf-8", errors="ignore"))
+                text = None
+
+            if text is not None:
+                if not text.strip():
+                    corrupt = True
+                    salvaged = {}
+                elif _KEYFILE_CLS is not None:
+                    try:
+                        kf_try = _KEYFILE_CLS()
+                        if hasattr(kf_try, "load_from_data"):
+                            kf_try.load_from_data(
+                                text, -1, _KEYFILE_FLAGS_NONE)
+                        else:
+                            kf_try.load_from_file(
+                                CONF_FILE, _KEYFILE_FLAGS_NONE)
+                        if (hasattr(kf_try, "has_group")
+                                and not kf_try.has_group("previewer")):
+                            corrupt = True
+                            salvaged = _salvage_config_ini(text)
+                        else:
+                            kf = kf_try
+                    except Exception as e:
+                        dbg("panel/_config_load: corrupt INI, salvaging: %s"
+                            % e)
+                        corrupt = True
+                        salvaged = _salvage_config_ini(text)
+                else:
+                    salvaged = _salvage_config_ini(text)
+
+        if kf is not None:
+            def _kf_raw(key):
+                try:
+                    if hasattr(kf, "get_value"):
+                        return kf.get_value("previewer", key)
+                    return kf.get_string("previewer", key)
+                except Exception:
+                    return None
+
+            def _kf_str(key):
+                try:
+                    return kf.get_string("previewer", key)
+                except Exception:
+                    return None
+
+            self._apply_config_values(_kf_raw, _kf_str)
+        elif salvaged is not None:
+            self._apply_config_values(salvaged.get, salvaged.get)
+
+        self._config_normalize()
+        if self._conf_debug_log:
+            set_debug_log(True)
+
+        if corrupt:
+            if len(raw) > 0:
+                _config_backup_corrupt(CONF_FILE)
+            self._config_save()
 
     # → REF PAN-DOC-28
     def _config_save(self):
-        if _KEYFILE_CLS is None:
-            dbg("GLib.KeyFile missing – config not savable")
-            return
+        # B4: normalize/clamp all values, serialize to GLib-compatible INI,
+        # and persist atomically (tmp + fsync + os.replace).
         try:
-            os.makedirs(CONF_DIR, exist_ok=True)
-            kf = _KEYFILE_CLS()
-            kf.set_boolean("previewer", "show_at_start",
-                           self._conf_show_at_start)
-            # F48: persist the folder contents list on/off.
-            kf.set_boolean("previewer", "folder_contents",
-                           self._conf_folder_contents)
-            # F12: persist the waterfall sample text.
-            kf.set_string("previewer", "font_sample_text",
-                          self._conf_font_sample_text)
-            # F81: persist the archive folder.
-            kf.set_string("previewer", "archive_dir",
-                          self._conf_archive_dir)
-            kf.set_boolean("previewer", "text_line_numbers",
-                           self._conf_text_linenumbers)
-            # F44: persist syntax highlighting.
-            kf.set_boolean("previewer", "text_syntax",
-                           self._conf_text_syntax)
-            # F67: persist the Markdown engine switch.
-            kf.set_string("previewer", "markdown_engine",
-                          self._conf_markdown_engine)
-            # F25: persist the line spacing.
-            kf.set_integer("previewer", "text_line_spacing",
-                           int(self._conf_text_line_spacing))
-            # F69: persist both font sizes.
-            kf.set_integer("previewer", "text_font_size",
-                           int(self._conf_text_font_size))
-            kf.set_integer("previewer", "meta_font_size",
-                           int(self._conf_meta_font_size))
-            # F12 part 3: persist the document cap.
-            kf.set_boolean("previewer", "doc_page_limit",
-                           self._conf_doc_page_limit)
-            kf.set_integer("previewer", "doc_max_pages",
-                           int(self._conf_doc_max_pages))
-            # F92: persist the dark-mode mode for PDF/Office pages.
-            kf.set_string("previewer", "doc_invert",
-                          self._conf_doc_invert)
-            kf.set_integer("previewer", "panel_width",
-                           int(self._panel_width))
-            # F87/F89: persist the print margins and the renderer
-            # opt-ins.
-            kf.set_integer("previewer", "print_margin_mm",
-                           int(self._conf_print_margin_mm))
-            # F90: persist the secondary column default width.
-            kf.set_integer("previewer", "aux_width",
-                           int(getattr(self, "_conf_aux_width", 520)))
-            # F94: persist the maximum preview width (0 = unlimited).
-            kf.set_integer("previewer", "preview_max_width",
-                           int(getattr(self,
-                                       "_conf_preview_max_width", 0)))
-            kf.set_boolean("previewer", "mermaid_render",
-                           self._conf_mermaid_render)
-            kf.set_boolean("previewer", "mathjax_render",
-                           self._conf_mathjax_render)
-            # F65: persist the debug logging toggle.
-            kf.set_boolean("previewer", "debug_log",
-                           self._conf_debug_log)
-            kf.save_to_file(CONF_FILE)
+            self._config_normalize()
+            ordered = (
+                ("show_at_start", self._conf_show_at_start),
+                ("folder_contents", self._conf_folder_contents),
+                ("font_sample_text", self._conf_font_sample_text),
+                ("archive_dir", self._conf_archive_dir),
+                ("text_line_numbers", self._conf_text_linenumbers),
+                ("text_syntax", self._conf_text_syntax),
+                ("markdown_engine", self._conf_markdown_engine),
+                ("text_line_spacing", self._conf_text_line_spacing),
+                ("text_font_size", self._conf_text_font_size),
+                ("meta_font_size", self._conf_meta_font_size),
+                ("doc_page_limit", self._conf_doc_page_limit),
+                ("doc_max_pages", self._conf_doc_max_pages),
+                ("doc_invert", self._conf_doc_invert),
+                ("panel_width", self._panel_width),
+                ("print_margin_mm", self._conf_print_margin_mm),
+                ("aux_width", self._conf_aux_width),
+                ("preview_max_width", self._conf_preview_max_width),
+                ("mermaid_render", self._conf_mermaid_render),
+                ("mathjax_render", self._conf_mathjax_render),
+                ("debug_log", self._conf_debug_log),
+            )
+            data = None
+            if _KEYFILE_CLS is not None:
+                try:
+                    kf = _KEYFILE_CLS()
+                    for key, val in ordered:
+                        if isinstance(val, bool):
+                            kf.set_boolean("previewer", key, val)
+                        elif isinstance(val, int):
+                            kf.set_integer("previewer", key, val)
+                        else:
+                            kf.set_string("previewer", key, val)
+                    if hasattr(kf, "to_data"):
+                        res = kf.to_data()
+                        data = res[0] if isinstance(res, tuple) else res
+                except Exception as e:
+                    dbg("panel/_config_save: KeyFile serialize fallback: %s"
+                        % e)
+            if not isinstance(data, str) or not data.strip():
+                data = _format_config_ini(ordered)
+            _config_write_atomic(CONF_FILE, data)
             # F69: reloaded CSS rules restyle open widgets live.
             apply_font_size_css(self._conf_text_font_size,
                                 self._conf_meta_font_size)
@@ -2152,7 +2355,8 @@ class PreviewPanel(PreviewToolbarMixin, MediaRendererMixin, DocsRendererMixin,
         # Configured maximum width (0 = unlimited). A positive cap
         # below PANEL_MIN_WIDTH cannot physically shrink the pane,
         # so floor it at PANEL_MIN_WIDTH to prevent clamp fights.
-        mx = int(getattr(self, "_conf_preview_max_width", 0))
+        mx = int(getattr(self, "_conf_preview_max_width",
+                         DEFAULT_PREVIEW_MAX_WIDTH))
         if mx <= 0:
             return 0
         return max(mx, PANEL_MIN_WIDTH)
@@ -2336,7 +2540,7 @@ class PreviewPanel(PreviewToolbarMixin, MediaRendererMixin, DocsRendererMixin,
             dbg("panel/_update_rec_dot: suppressed: %s" % e)
 
 
-PREVIEWER_VERSION = "1.24.14"
+PREVIEWER_VERSION = "1.24.15"
 dbg("previewer_panel %s loaded (F28/F29/F31 core: dispatch, helpers, "
     "config; renderers and toolbar as mixins)"
     % PREVIEWER_VERSION)

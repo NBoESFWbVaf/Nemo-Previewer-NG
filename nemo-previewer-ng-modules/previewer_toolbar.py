@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """
 nemo-previewer-ng
-previewer_toolbar.py – Version 1.24.14
+previewer_toolbar.py – Version 1.24.15
 
 Panel toolbar and settings window: action bar, preview toggle,
 Ctrl+Alt+P shortcut and all preference widgets.
@@ -30,6 +30,12 @@ from previewer_util import (
     pick_icon,
     pack_hint,
     PANEL_MIN_WIDTH,
+    DEFAULT_PREVIEW_MAX_WIDTH,
+    CONF_INT_BOUNDS, CONF_FONT_SAMPLE_MAX_LEN,
+    clamp_config_int,
+    sanitize_config_enum,
+    sanitize_font_sample_text,
+    sanitize_archive_dir,
     TOGGLE_ACCEL_KEY, TOGGLE_ACCEL_MODS,
 )
 from previewer_render_docs import HAVE_POPPLER, SOFFICE, _OFFICE_EXTS
@@ -229,8 +235,9 @@ class PreviewToolbarMixin:
                        spacing=8)
         mrow.pack_start(Gtk.Label(label=_("Info table font size (px)")),
                         False, False, 0)
+        meta_lo, meta_hi = CONF_INT_BOUNDS["meta_font_size"]
         adj = Gtk.Adjustment(value=self._conf_meta_font_size,
-                             lower=0, upper=28, step_increment=1,
+                             lower=meta_lo, upper=meta_hi, step_increment=1,
                              page_increment=2)
         self._settings_metasize_spin = Gtk.SpinButton.new(adj, 1.0, 0)
         self._settings_metasize_spin.set_tooltip_text(
@@ -247,8 +254,9 @@ class PreviewToolbarMixin:
         lbl_width = Gtk.Label(label=_("Default width at launch"))
         lbl_width.set_halign(Gtk.Align.START)
         wrow.pack_start(lbl_width, False, False, 0)
+        pw_lo, pw_hi = CONF_INT_BOUNDS["panel_width"]
         adj = Gtk.Adjustment(value=self._panel_width,
-                             lower=PANEL_MIN_WIDTH, upper=1600,
+                             lower=pw_lo, upper=pw_hi,
                              step_increment=10, page_increment=50)
         self._settings_spin = Gtk.SpinButton.new(adj, 1.0, 0)
         self._settings_spin.set_value(self._panel_width)
@@ -269,8 +277,9 @@ class PreviewToolbarMixin:
         albl = Gtk.Label(label=_("Secondary column width (px)"))
         albl.set_halign(Gtk.Align.START)
         arow.pack_start(albl, False, False, 0)
+        aw_lo, aw_hi = CONF_INT_BOUNDS["aux_width"]
         aadj = Gtk.Adjustment(value=self._conf_aux_width,
-                              lower=320, upper=2000,
+                              lower=aw_lo, upper=aw_hi,
                               step_increment=10, page_increment=50)
         self._settings_auxwidth_spin = Gtk.SpinButton.new(aadj, 1.0, 0)
         self._settings_auxwidth_spin.set_tooltip_text(
@@ -290,8 +299,9 @@ class PreviewToolbarMixin:
         mlbl = Gtk.Label(label=_("Maximum preview width (px)"))
         mlbl.set_halign(Gtk.Align.START)
         mrow2.pack_start(mlbl, False, False, 0)
+        mw_lo, mw_hi = CONF_INT_BOUNDS["preview_max_width"]
         madj = Gtk.Adjustment(value=self._conf_preview_max_width,
-                              lower=0, upper=8000,
+                              lower=mw_lo, upper=mw_hi,
                               step_increment=10, page_increment=100)
         self._settings_maxwidth_spin = Gtk.SpinButton.new(madj, 1.0, 0)
         self._settings_maxwidth_spin.set_tooltip_text(
@@ -337,8 +347,9 @@ class PreviewToolbarMixin:
                        spacing=8)
         srow.pack_start(Gtk.Label(label=_("Line spacing (px)")),
                         False, False, 0)
+        ls_lo, ls_hi = CONF_INT_BOUNDS["text_line_spacing"]
         adj = Gtk.Adjustment(value=self._conf_text_line_spacing,
-                             lower=0, upper=12, step_increment=1,
+                             lower=ls_lo, upper=ls_hi, step_increment=1,
                              page_increment=2)
         self._settings_spacing_spin = Gtk.SpinButton.new(adj, 1.0, 0)
         self._settings_spacing_spin.set_tooltip_text(
@@ -354,8 +365,9 @@ class PreviewToolbarMixin:
                        spacing=8)
         trow.pack_start(Gtk.Label(label=_("Preview font size (px)")),
                         False, False, 0)
+        ts_lo, ts_hi = CONF_INT_BOUNDS["text_font_size"]
         adj = Gtk.Adjustment(value=self._conf_text_font_size,
-                             lower=0, upper=28, step_increment=1,
+                             lower=ts_lo, upper=ts_hi, step_increment=1,
                              page_increment=2)
         self._settings_textsize_spin = Gtk.SpinButton.new(adj, 1.0, 0)
         self._settings_textsize_spin.set_tooltip_text(
@@ -403,8 +415,9 @@ class PreviewToolbarMixin:
                         spacing=8)
         mrow2.pack_start(Gtk.Label(label=_("Print margins (mm)")),
                          False, False, 0)
+        pm_lo, pm_hi = CONF_INT_BOUNDS["print_margin_mm"]
         madj = Gtk.Adjustment(value=self._conf_print_margin_mm,
-                              lower=3, upper=50, step_increment=1,
+                              lower=pm_lo, upper=pm_hi, step_increment=1,
                               page_increment=5)
         self._settings_margin_spin = Gtk.SpinButton.new(madj, 1.0, 0)
         self._settings_margin_spin.set_tooltip_text(
@@ -439,8 +452,9 @@ class PreviewToolbarMixin:
         lbl_pages = Gtk.Label(label=_("Maximum number of pages"))
         lbl_pages.set_halign(Gtk.Align.START)
         prow.pack_start(lbl_pages, False, False, 0)
+        dp_lo, dp_hi = CONF_INT_BOUNDS["doc_max_pages"]
         padj = Gtk.Adjustment(value=self._conf_doc_max_pages,
-                              lower=1, upper=999,
+                              lower=dp_lo, upper=dp_hi,
                               step_increment=1, page_increment=10)
         self._settings_pages_spin = Gtk.SpinButton.new(padj, 1.0, 0)
         self._settings_pages_spin.set_value(self._conf_doc_max_pages)
@@ -485,6 +499,7 @@ class PreviewToolbarMixin:
         flabel.set_halign(Gtk.Align.START)
         frow.pack_start(flabel, False, False, 0)
         self._settings_font_entry = Gtk.Entry()
+        self._settings_font_entry.set_max_length(CONF_FONT_SAMPLE_MAX_LEN)
         self._settings_font_entry.set_text(self._conf_font_sample_text)
         self._settings_font_entry.set_tooltip_text(
             _("Text for the font preview – applies live to the font "
@@ -519,8 +534,10 @@ class PreviewToolbarMixin:
 
     def _on_archive_dir_set(self, chooser):
         # Save immediately – no separate save button needed.
-        folder = chooser.get_filename()
-        self._conf_archive_dir = folder or ""
+        folder = sanitize_archive_dir(chooser.get_filename() or "")
+        if folder == self._conf_archive_dir:
+            return
+        self._conf_archive_dir = folder
         self._config_save()
 
     def _on_show_at_start_toggled(self, chk):
@@ -547,14 +564,14 @@ class PreviewToolbarMixin:
 
     # → REF TB-DOC-9
     def _on_font_sample_changed(self, entry):
-        t = entry.get_text()
-        if t.strip():
+        t = sanitize_font_sample_text(entry.get_text(), "")
+        if t and t != self._conf_font_sample_text:
             self._conf_font_sample_text = t
             self._config_save()
-        if self._path and os.path.splitext(
-                self._path.lower())[1] in (".ttf", ".otf", ".ttc",
-                                            ".woff"):
-            self._render()
+            if self._path and os.path.splitext(
+                    self._path.lower())[1] in (".ttf", ".otf", ".ttc",
+                                                ".woff"):
+                self._render()
 
     # → REF TB-DOC-10
     def _on_linenumbers_toggled(self, chk):
@@ -567,7 +584,9 @@ class PreviewToolbarMixin:
     def _on_line_spacing_changed(self, spin):
         # F25: the value lands in memory at once; saving and the
         # re-render wait for the spin to go QUIET (400 ms).
-        value = int(spin.get_value())
+        value = clamp_config_int(
+            "text_line_spacing", spin.get_value(),
+            self._conf_text_line_spacing)
         if value == self._conf_text_line_spacing:
             return
         self._conf_text_line_spacing = value
@@ -594,7 +613,9 @@ class PreviewToolbarMixin:
         # descriptions of explicit fonts – the CSS reload alone no
         # longer restyles the open text preview. F25 pattern:
         # render once after the spin went QUIET (400 ms).
-        value = int(spin.get_value())
+        value = clamp_config_int(
+            "text_font_size", spin.get_value(),
+            self._conf_text_font_size)
         if value == self._conf_text_font_size:
             return
         self._conf_text_font_size = value
@@ -628,7 +649,12 @@ class PreviewToolbarMixin:
         # F87: persist the margin; it takes effect on the NEXT print
         # (the page setup is built per print job), no re-render
         # needed.
-        self._conf_print_margin_mm = int(spin.get_value())
+        value = clamp_config_int(
+            "print_margin_mm", spin.get_value(),
+            self._conf_print_margin_mm)
+        if value == self._conf_print_margin_mm:
+            return
+        self._conf_print_margin_mm = value
         self._config_save()
 
     # → REF TB-DOC-18
@@ -646,7 +672,12 @@ class PreviewToolbarMixin:
     def _on_meta_size_changed(self, spin):
         # F69: save only – the reloaded CSS rule restyles the
         # open info tables live (no re-render needed).
-        self._conf_meta_font_size = int(spin.get_value())
+        value = clamp_config_int(
+            "meta_font_size", spin.get_value(),
+            self._conf_meta_font_size)
+        if value == self._conf_meta_font_size:
+            return
+        self._conf_meta_font_size = value
         self._config_save()
 
     # → REF TB-DOC-11
@@ -667,7 +698,9 @@ class PreviewToolbarMixin:
     # → REF TB-DOC-13
     def _on_doc_max_pages_changed(self, spin):
         try:
-            value = max(1, min(999, int(spin.get_value())))
+            value = clamp_config_int(
+                "doc_max_pages", spin.get_value(),
+                self._conf_doc_max_pages)
             if value == self._conf_doc_max_pages:
                 return
             self._conf_doc_max_pages = value
@@ -679,8 +712,9 @@ class PreviewToolbarMixin:
     # → REF TB-DOC-24
     def _on_doc_invert_changed(self, combo):
         # F92: persist the dark-mode mode for documents and re-render.
-        val = combo.get_active_id()
-        if val not in ("auto", "always", "never"):
+        raw = combo.get_active_id()
+        val = sanitize_config_enum("doc_invert", raw, self._conf_doc_invert)
+        if val == self._conf_doc_invert:
             return
         self._conf_doc_invert = val
         self._config_save()
@@ -694,7 +728,8 @@ class PreviewToolbarMixin:
     # → REF TB-DOC-15
     def _on_start_width_changed(self, spin):
         try:
-            value = int(spin.get_value())
+            value = clamp_config_int(
+                "panel_width", spin.get_value(), self._panel_width)
             if value == self._panel_width:
                 return
             self._panel_width = value
@@ -711,7 +746,11 @@ class PreviewToolbarMixin:
         # applies on the NEXT open of the column – manual divider
         # drags still win for the session (1.2.1).
         try:
-            self._conf_aux_width = int(spin.get_value())
+            value = clamp_config_int(
+                "aux_width", spin.get_value(), self._conf_aux_width)
+            if value == self._conf_aux_width:
+                return
+            self._conf_aux_width = value
             self._config_save()
         except Exception as e:
             dbg("toolbar/_on_aux_width_changed: suppressed: %s" % e)
@@ -723,14 +762,19 @@ class PreviewToolbarMixin:
         # never triggers mid-typing size-allocate clamping or config
         # write storms.
         try:
-            value = max(0, min(8000, int(spin.get_value())))
+            value = clamp_config_int(
+                "preview_max_width", spin.get_value(),
+                getattr(self, "_conf_preview_max_width",
+                        DEFAULT_PREVIEW_MAX_WIDTH))
             cur_pending = getattr(
                 self, "_pending_max_width",
-                getattr(self, "_conf_preview_max_width", 0))
+                getattr(self, "_conf_preview_max_width",
+                        DEFAULT_PREVIEW_MAX_WIDTH))
             if (value == cur_pending
                     and getattr(self, "_maxwidth_timer_id", None) is not None):
                 return
-            if (value == getattr(self, "_conf_preview_max_width", 0)
+            if (value == getattr(self, "_conf_preview_max_width",
+                                 DEFAULT_PREVIEW_MAX_WIDTH)
                     and getattr(self, "_maxwidth_timer_id", None) is None):
                 return
             self._pending_max_width = value
@@ -750,7 +794,8 @@ class PreviewToolbarMixin:
             if value is None:
                 return False
             self._pending_max_width = None
-            if value == getattr(self, "_conf_preview_max_width", 0):
+            if value == getattr(self, "_conf_preview_max_width",
+                                DEFAULT_PREVIEW_MAX_WIDTH):
                 return False
             self._conf_preview_max_width = value
             self._config_save()
@@ -1082,7 +1127,7 @@ class PreviewToolbarMixin:
             self._btn_archive.hide()
 
 
-PREVIEWER_VERSION = "1.24.14"
+PREVIEWER_VERSION = "1.24.15"
 dbg("previewer_toolbar %s loaded (F29: action bar, settings dialog, "
     "Ctrl+Alt+P shortcut as its own mixin)"
     % PREVIEWER_VERSION)

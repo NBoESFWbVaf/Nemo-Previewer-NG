@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """
 nemo-previewer-ng
-previewer_render_text.py – Version 1.24.14
+previewer_render_text.py – Version 1.24.15
 
 Text renderers: plain text and source code, Markdown, e-mail,
 e-books, vCards and the font waterfall preview.
@@ -5596,7 +5596,7 @@ class TextRendererMixin:
         return False
 
 
-PREVIEWER_VERSION = "1.24.14"
+PREVIEWER_VERSION = "1.24.15"
 dbg("previewer_render_text %s loaded (F31: text/markdown/EML/e-book/font; "
     "F7: vCard contact card; F44: syntax highlighting via source_path; "
     "F8: CSV table; F6: SQLite overview; F52: ICS events; "
