@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """
 nemo-previewer-ng
-previewer_render_docs.py – Version 1.24.11
+previewer_render_docs.py – Version 1.24.12
 
 Document renderers: PDF as scrollable pages, office documents
 via LibreOffice background conversion with caching.
@@ -376,9 +376,10 @@ class DocsRendererMixin:
     # → REF DOC-DOC-8
     def _pdf_idle_step(self, doc, path, src_w, count, i, gen):
         try:
-            # Abort if a newer render pass ran meanwhile (generation
-            # bumped) or the PDF view was disposed (stale check).
-            if gen != self._pdf_gen or self._pdf_box is None:
+            # Abort if the panel is gone, a newer render pass ran
+            # (generation bumped), or the PDF view was disposed.
+            if (getattr(self, "_destroyed", False)
+                    or gen != self._pdf_gen or self._pdf_box is None):
                 return False
             pb = self._pdf_page_pixbuf(doc.get_page(i), src_w)
             img = Gtk.Image()
@@ -506,6 +507,8 @@ class DocsRendererMixin:
     def _pdf_relayout(self):
         # K18: the follow-up allocation pass never runs (queue_resize
         # is absorbed) – reallocate the viewport as a scroll does.
+        if getattr(self, "_destroyed", False):
+            return False
         try:
             box = self._pdf_box
             scroll = self._pdf_scroll
@@ -536,8 +539,9 @@ class DocsRendererMixin:
         return False
 
     def _pdf_scale_step(self, target, gen):
-        # K12: stale pass – a newer resize or a clear ran.
-        if gen != self._pdf_scale_gen or self._pdf_box is None:
+        # K12/B1: stale pass – panel gone, newer resize, or clear ran.
+        if (getattr(self, "_destroyed", False)
+                or gen != self._pdf_scale_gen or self._pdf_box is None):
             dbg("docs/_pdf_scale_step: stale (gen %d/%d, box %s)"
                 % (gen, self._pdf_scale_gen,
                    "gone" if self._pdf_box is None else "live"))
@@ -1002,7 +1006,7 @@ class DocsRendererMixin:
         page.render_for_printing(cr)
 
 
-PREVIEWER_VERSION = "1.24.11"
+PREVIEWER_VERSION = "1.24.12"
 dbg("previewer_render_docs %s loaded (F31: PDF/office renderer; "
     "page caps and LibreOffice cache stay)"
     % PREVIEWER_VERSION)

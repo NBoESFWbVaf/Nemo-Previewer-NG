@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """
 nemo-previewer-ng
-previewer_render_text.py – Version 1.24.11
+previewer_render_text.py – Version 1.24.12
 
 Text renderers: plain text and source code, Markdown, e-mail,
 e-books, vCards and the font waterfall preview.
@@ -11,6 +11,7 @@ e-books, vCards and the font waterfall preview.
 import os
 import sys
 import re
+import atexit
 import base64
 import csv
 import ctypes
@@ -2784,7 +2785,32 @@ _FONT_SAMPLE_TEXT = ("The quick brown fox jumps over the "
                      "lazy dog")
 # Process state (no global keyword, project convention): temp dir
 # for the fontconfig takeover, taken-over paths, ordered copy list.
-_FONT_STATE = {"tmpdir": None, "added": set(), "copies": []}
+_FONT_STATE = {"tmpdir": None, "added": set(), "copies": [],
+               "atexit": False}
+
+
+def _font_cleanup_tmpdir():
+    # B1: remove the per-process fontconfig scratch directory on exit
+    # so Nemo restarts never leave orphaned /tmp/previewer-font-* dirs.
+    td = _FONT_STATE.get("tmpdir")
+    if td:
+        _FONT_STATE["tmpdir"] = None
+        _FONT_STATE["copies"] = []
+        _FONT_STATE["added"].clear()
+        try:
+            shutil.rmtree(td, ignore_errors=True)
+        except Exception:
+            pass
+
+
+def _font_ensure_tmpdir():
+    state = _FONT_STATE
+    if state["tmpdir"] is None:
+        state["tmpdir"] = tempfile.mkdtemp(prefix="previewer-font-")
+        if not state["atexit"]:
+            atexit.register(_font_cleanup_tmpdir)
+            state["atexit"] = True
+    return state["tmpdir"]
 # R5: cap the temp dir at 64 copies – fontconfig keeps deleted
 # fonts in memory until the process ends; the dir must not grow forever.
 _FONT_COPY_LIMIT = 64
@@ -2937,14 +2963,11 @@ def _font_faces(path):
         # parked in the font temp dir (→ REF TXT-FONT-3).
         sfnt = _woff1_to_sfnt(data)
         state = _FONT_STATE
-        if state["tmpdir"] is None:
-            state["tmpdir"] = tempfile.mkdtemp(
-                prefix="previewer-font-")
+        tmpdir = _font_ensure_tmpdir()
         stem = os.path.splitext(os.path.basename(path))[0]
         digest = hashlib.sha1(os.path.abspath(path).encode(
             "utf-8", "replace")).hexdigest()[:8]
-        reg = os.path.join(state["tmpdir"],
-                           "%s-%s.ttf" % (stem, digest))
+        reg = os.path.join(tmpdir, "%s-%s.ttf" % (stem, digest))
         if not os.path.exists(reg):
             with open(reg, "wb") as fh:
                 fh.write(sfnt)
@@ -3000,18 +3023,17 @@ def _fc_add_font_file(path):
     if path in state["added"]:
         return True
     try:
-        if state["tmpdir"] is None:
-            state["tmpdir"] = tempfile.mkdtemp(prefix="previewer-font-")
+        tmpdir = _font_ensure_tmpdir()
         # F11: rebuilt WOFF sfnts already live in the temp dir –
         # no second copy of them.
-        if os.path.dirname(os.path.abspath(path)) != state["tmpdir"]:
+        if os.path.dirname(os.path.abspath(path)) != tmpdir:
             # Target name with a hash of the SOURCE path: two fonts
             # with the same file name must not clash (B1) – first
             # copy would win.
             stem, ext = os.path.splitext(os.path.basename(path))
             digest = hashlib.sha1(os.path.abspath(path).encode(
                 "utf-8", "replace")).hexdigest()[:8]
-            dest = os.path.join(state["tmpdir"], "%s-%s%s" % (stem, digest, ext))
+            dest = os.path.join(tmpdir, "%s-%s%s" % (stem, digest, ext))
             if not os.path.exists(dest):
                 shutil.copy2(path, dest)
                 # → REF TXT-FONT-1
@@ -4780,6 +4802,11 @@ class TextRendererMixin:
         # script to swap them for SVGs - the print must not catch
         # the escaped source text. F89: the same pattern waits for
         # MathJax (md-math containers).
+        if getattr(self, "_destroyed", False):
+            self._md_print_view = None
+            self._md_print_base_uri = None
+            self._md_print_op = None
+            return
         if event != WebKit2.LoadEvent.FINISHED:
             return
         if view is not getattr(self, "_md_print_view", None):
@@ -4800,7 +4827,8 @@ class TextRendererMixin:
         # div carries its SVG yet; bounded at ~4 s (27 x 150 ms),
         # on timeout the document prints as loaded (the fence
         # source is the graceful degradation, never a hang).
-        if view is not getattr(self, "_md_print_view", None):
+        if (getattr(self, "_destroyed", False)
+                or view is not getattr(self, "_md_print_view", None)):
             return False
         self._md_print_ticks = getattr(self, "_md_print_ticks", 0) + 1
         try:
@@ -4817,7 +4845,8 @@ class TextRendererMixin:
     def _md_print_mermaid_done(self, view, result):
         # F88: the poll answer - print when every div has its SVG
         # or the bound is reached, whichever comes first.
-        if view is not getattr(self, "_md_print_view", None):
+        if (getattr(self, "_destroyed", False)
+                or view is not getattr(self, "_md_print_view", None)):
             return False
         ready = False
         try:
@@ -4848,7 +4877,8 @@ class TextRendererMixin:
         # yet; bounded at ~4 s (27 x 150 ms), on timeout the
         # document prints as loaded (the TeX source is the graceful
         # degradation, never a hang).
-        if view is not getattr(self, "_md_print_view", None):
+        if (getattr(self, "_destroyed", False)
+                or view is not getattr(self, "_md_print_view", None)):
             return False
         self._md_print_ticks = getattr(self, "_md_print_ticks", 0) + 1
         try:
@@ -4866,7 +4896,8 @@ class TextRendererMixin:
         # F89: the MathJax poll answer - print when every md-math
         # container is rendered or the bound is reached, whichever
         # comes first.
-        if view is not getattr(self, "_md_print_view", None):
+        if (getattr(self, "_destroyed", False)
+                or view is not getattr(self, "_md_print_view", None)):
             return False
         ready = False
         try:
@@ -4887,7 +4918,8 @@ class TextRendererMixin:
     def _md_print_start(self, view):
         # F85/F88: the print operation itself - explicit page setup
         # (B19/B23/F87) and the dialog via idle (nested main loop).
-        if view is not getattr(self, "_md_print_view", None):
+        if (getattr(self, "_destroyed", False)
+                or view is not getattr(self, "_md_print_view", None)):
             return False
         try:
             op = WebKit2.PrintOperation.new(view)
@@ -4920,11 +4952,18 @@ class TextRendererMixin:
             dbg("text/_md_print_loaded: page setup suppressed:"
                 " %s" % e)
         GLib.idle_add(self._md_print_run, op)
+        return False
 
     # → REF TXT-PRINT-2
     def _md_print_run(self, op):
-        # F85: the print dialog itself; on cancel the references
-        # are dropped here, on print the finished signal cleans up.
+        # F85/B1: the print dialog itself; bail out if the panel was
+        # torn down before the idle fired, drop refs on cancel.
+        if (getattr(self, "_destroyed", False)
+                or op is not getattr(self, "_md_print_op", None)):
+            self._md_print_view = None
+            self._md_print_base_uri = None
+            self._md_print_op = None
+            return False
         ok = False
         try:
             top = self.get_toplevel()
@@ -5567,7 +5606,7 @@ class TextRendererMixin:
         return False
 
 
-PREVIEWER_VERSION = "1.24.11"
+PREVIEWER_VERSION = "1.24.12"
 dbg("previewer_render_text %s loaded (F31: text/markdown/EML/e-book/font; "
     "F7: vCard contact card; F44: syntax highlighting via source_path; "
     "F8: CSV table; F6: SQLite overview; F52: ICS events; "

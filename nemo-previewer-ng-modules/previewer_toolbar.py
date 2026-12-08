@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """
 nemo-previewer-ng
-previewer_toolbar.py – Version 1.24.11
+previewer_toolbar.py – Version 1.24.12
 
 Panel toolbar and settings window: action bar, preview toggle,
 Ctrl+Alt+P shortcut and all preference widgets.
@@ -578,9 +578,11 @@ class PreviewToolbarMixin:
 
     # → REF TB-DOC-17
     def _on_line_spacing_quiet(self):
-        # F25: fires once after the spin is quiet – one config
+        # F25/B1: fires once after the spin is quiet – one config
         # write and ONE re-render of the open text preview.
         self._spacing_render_id = None
+        if getattr(self, "_destroyed", False):
+            return False
         self._config_save()
         if self._last_textish and self._path:
             self._render()
@@ -631,9 +633,11 @@ class PreviewToolbarMixin:
 
     # → REF TB-DOC-18
     def _on_text_size_quiet(self):
-        # B12: fires once after the spin is quiet – one config
+        # B12/B1: fires once after the spin is quiet – one config
         # write and ONE re-render of the open text preview.
         self._textsize_render_id = None
+        if getattr(self, "_destroyed", False):
+            return False
         self._config_save()
         if self._last_textish and self._path:
             self._render()
@@ -861,8 +865,10 @@ class PreviewToolbarMixin:
 
     # → REF TB-DOC-22
     def _on_xbit_file_changed(self, mon, gfile, other, event):
-        # F74: inotify IN_ATTRIB path (permissions dialog) – the
-        # refresh recreates the monitor safely inside its callback.
+        # F74/B1: inotify IN_ATTRIB path (permissions dialog) – skip if
+        # the panel was already torn down; otherwise refresh safely.
+        if getattr(self, "_destroyed", False):
+            return
         self._update_xbit_button()
 
     # → REF TB-RUN-3
@@ -1076,7 +1082,7 @@ class PreviewToolbarMixin:
             self._btn_archive.hide()
 
 
-PREVIEWER_VERSION = "1.24.11"
+PREVIEWER_VERSION = "1.24.12"
 dbg("previewer_toolbar %s loaded (F29: action bar, settings dialog, "
     "Ctrl+Alt+P shortcut as its own mixin)"
     % PREVIEWER_VERSION)

@@ -9,6 +9,16 @@ All notable changes to the Nemo Previewer are documented in this file. Format: [
 - Repo cleanup (user decision): the flat module copies in the repository root are gone – the seven `previewer_*.py` modules, `REFERENCE.md` and `po/de.po` live only in the subfolder `nemo-previewer-modules/`, as in the 1.0.0 release tree. The root keeps the entry point `previewer.py`, the docs and the pot file. The INSTALL copy steps now source the modules and the translation catalog from the subfolder (they had referenced root paths that the 1.0.0 tree no longer had). No code change, no version bump – the deployment layout is untouched.
 - Repo cleanup (user decision, follow-up): the two unused duplicate copies `previewer_render_select.py` and `previewer_render_util.py` in `nemo-previewer-modules/` are gone. They were byte-identical leftovers of the module-split era, imported by nothing (the code imports `previewer_select` and `previewer_util`); both were verified byte-identical to the current 1.19.3 modules immediately before deletion, so nothing newer was lost. The real modules are untouched. No code change, no version bump – the deployment layout is untouched.
 
+## \[1.24.12\] – 2026-12-08
+
+### Fixed
+
+- B1: lifecycle and teardown safety across window, panel, file monitors, timers, and async callbacks:
+  - `previewer.py`: track `PanelState.destroyed`, disconnect all view signal handlers via `handler_is_connected`/`disconnect`, remove the poll timer and clear `window._previewer_state` on window destroy, and guard `_poll`, `_refresh_soon`, `_on_crowbar_placed`, and `PanelState` UI callbacks so dead windows never re-trigger reconciliation or recreate state.
+  - `previewer_panel.py`: expand `_on_panel_destroy` to cancel active `Gio.FileMonitor` watches (`_xbit_mon`, `_dauerplay_mon`), bump all async generation counters (`_img_scale_gen`, `_pdf_gen`, `_pdf_scale_gen`, `_tags_gen`, `_font_scale_gen`), release pixbuf/store/WebKit print references, guard handler disconnects with `handler_is_connected`, harden `_cancel_pending_render`, and guard `_scale_step` and `_on_pending_render` against post-destroy execution.
+  - `previewer_toolbar.py`, `previewer_render_docs.py`, `previewer_render_media.py`, `previewer_util.py`: add `_destroyed` / `in_destruction()` guards to `_on_xbit_file_changed`, `_on_line_spacing_quiet`, `_on_text_size_quiet`, `_pdf_idle_step`, `_pdf_relayout`, `_pdf_scale_step`, `_on_dauerplay_file_changed`, `_dauerplay_advance`, `_tick_player`, `_tags_aux_fill` idle apply, and `center_window`'s `_force_size` idle callback.
+  - `previewer_render_text.py`: register an `atexit` cleanup handler for `/tmp/previewer-font-*` via `_font_ensure_tmpdir()` / `_font_cleanup_tmpdir()` and guard all seven WebKit print callbacks (`_md_print_loaded`, `_md_print_wait_mermaid`, `_md_print_mermaid_done`, `_md_print_wait_mathjax`, `_md_print_mathjax_done`, `_md_print_start`, `_md_print_run`) against post-destroy or stale-operation execution.
+
 ## \[1.24.11\] – 2026-12-08
 
 ### Fixed

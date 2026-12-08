@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """
 nemo-previewer-ng
-previewer_render_media.py – Version 1.24.11
+previewer_render_media.py – Version 1.24.12
 
 Media renderers: images and SVG (EXIF-aware), audio with player
 and seek bar, video info tiles.
@@ -1625,7 +1625,7 @@ class MediaRendererMixin:
 
     # → REF MED-DOC-38
     def _tick_player(self):
-        if self._playbin is None:
+        if getattr(self, "_destroyed", False) or self._playbin is None:
             self._progress_timer = 0
             return False
         try:
@@ -1737,6 +1737,8 @@ class MediaRendererMixin:
         # the idle hop lets the panel clear its preview first
         # (set_selection of the advance cancels this very monitor –
         # allowed, F74 lore).
+        if getattr(self, "_destroyed", False):
+            return
         if event != Gio.FileMonitorEvent.DELETED:
             return
         if not getattr(self, "_dauerplay", False):
@@ -1756,6 +1758,8 @@ class MediaRendererMixin:
         # one (wrap-around to the first when it was the last) –
         # rendered through the normal set_selection path, so
         # preview, x-bit/print buttons and auto-play stay in sync.
+        if getattr(self, "_destroyed", False):
+            return False
         try:
             folder = os.path.dirname(deleted) or "."
             try:
@@ -1962,8 +1966,9 @@ class MediaRendererMixin:
             rows = _exiftool_tag_rows(path)
 
             def apply():
-                # A newer "more" request took over – drop this one.
-                if gen != self._tags_gen:
+                # Panel gone or a newer "more" request took over – drop.
+                if (getattr(self, "_destroyed", False)
+                        or gen != self._tags_gen):
                     return False
                 store = self._tags_store
                 if store is None:
@@ -2000,7 +2005,7 @@ class MediaRendererMixin:
         return btn
 
 
-PREVIEWER_VERSION = "1.24.11"
+PREVIEWER_VERSION = "1.24.12"
 dbg("previewer_render_media %s loaded (F31: image/SVG/audio/video "
     "renderer; F79: Dauerplay toggle; R9/B7 discipline and caps stay)"
     % PREVIEWER_VERSION)

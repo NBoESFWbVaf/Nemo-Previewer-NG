@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """
 nemo-previewer-ng
-previewer.py – Version 1.24.11
+previewer.py – Version 1.24.12
 
 Entry point and Nemo integration: injects the preview panel into
 every Nemo window, loads the seven modules from the
@@ -55,7 +55,7 @@ from previewer_panel import PreviewPanel
 
 # PREVIEWER_VERSION must be identical in all eight modules; the entry
 # point checks loaded modules and warns about outdated copies.
-PREVIEWER_VERSION = "1.24.11"
+PREVIEWER_VERSION = "1.24.12"
 import previewer_util
 import previewer_select
 import previewer_panel
@@ -88,6 +88,7 @@ class PanelState:
         self.view = None
         self.view_handlers = []
         self.poll_id = 0
+        self.destroyed = False
         self.last_sel = None
         self.pos_pending = True
         self.none_dbg_at = 0
@@ -193,6 +194,8 @@ class PanelState:
 
     # → REF ENT-DOC-7
     def _on_toolbar_toggle(self, btn):
+        if self.destroyed:
+            return
         # F66: the toggle switches the whole shell (preview column
         # plus aux column), never the panel alone.
         if btn.get_active():
@@ -202,6 +205,8 @@ class PanelState:
 
     # → REF ENT-DOC-8
     def _on_panel_visibility(self, panel, prop):
+        if self.destroyed:
+            return
         try:
             self.toggle_btn.set_active(panel.get_visible())
         except Exception as e:
@@ -209,6 +214,8 @@ class PanelState:
 
     # → REF ENT-DOC-9
     def _on_hpaned_draw(self, paned, cr):
+        if self.destroyed:
+            return False
         try:
             self.panel._paint_background(paned, cr)
         except Exception as e:
@@ -216,7 +223,7 @@ class PanelState:
         return False
 
     def _on_size_allocate(self, paned, alloc):
-        if not self.pos_pending:
+        if self.destroyed or not self.pos_pending:
             return
         # F12: start width from the config; without config the
         # default PANEL_WIDTH (350 px) applies – since 0.41.0 the
@@ -532,11 +539,14 @@ def _refresh(st):
 
 # → REF ENT-DOC-15
 def _refresh_soon(st):
-    GLib.idle_add(lambda: (_refresh(st), False)[1])
+    GLib.idle_add(lambda: (None if st.destroyed else _refresh(st), False)[1])
 
 
 # → REF ENT-DOC-16
 def _poll(st):
+    if st.destroyed:
+        st.poll_id = 0
+        return False
     try:
         _reconcile(st)
         _refresh(st)
@@ -547,12 +557,31 @@ def _poll(st):
 
 # → REF ENT-DOC-17
 def _on_window_destroyed(window, st):
+    # B1: mark teardown immediately so queued idle callbacks and
+    # crowbar retries bail out without touching the dead window.
+    st.destroyed = True
     try:
         if st.poll_id:
             GLib.source_remove(st.poll_id)
         st.poll_id = 0
     except Exception as e:
         dbg("previewer/_on_window_destroyed: suppressed: %s" % e)
+    try:
+        for obj, hid in st.view_handlers:
+            try:
+                if obj.handler_is_connected(hid):
+                    obj.disconnect(hid)
+            except Exception:
+                pass
+        st.view_handlers = []
+        st.view = None
+    except Exception as e:
+        dbg("previewer/_on_window_destroyed: handlers suppressed: %s" % e)
+    try:
+        if getattr(window, "_previewer_state", None) is st:
+            window._previewer_state = None
+    except Exception:
+        pass
     return False
 
 
@@ -573,7 +602,9 @@ def _get_state(window):
 
 # → REF ENT-DOC-18
 def _on_crowbar_placed(crowbar, window, uri, tries):
-    st = _get_state(window)
+    st = getattr(window, "_previewer_state", None)
+    if st is None or st.destroyed:
+        return False
     if crowbar.get_parent() is None:
         tries[0] += 1
         return tries[0] < 40  # not placed yet → keep waiting

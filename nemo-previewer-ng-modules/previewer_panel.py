@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """
 nemo-previewer-ng
-previewer_panel.py – Version 1.24.11
+previewer_panel.py – Version 1.24.12
 
 Panel core: file-type dispatch, preview widgets and configuration;
 inherits the toolbar and renderer mixins and paints the panel
@@ -740,13 +740,18 @@ class PreviewPanel(PreviewToolbarMixin, MediaRendererMixin, DocsRendererMixin,
         # F2: drop a queued debounced render – the selection moved
         # on, so its result would be thrown away anyway.
         if self._pending_render_id is not None:
-            GLib.source_remove(self._pending_render_id)
+            try:
+                GLib.source_remove(self._pending_render_id)
+            except Exception as e:
+                dbg("panel/_cancel_pending_render: suppressed: %s" % e)
             self._pending_render_id = None
 
     def _on_pending_render(self):
-        # F2: fires once after selection quiet; returning False
+        # F2/B1: fires once after selection quiet; returning False
         # removes the timeout source by itself.
         self._pending_render_id = None
+        if self._destroyed:
+            return False
         if self._path:
             self._render()
         return False
@@ -1044,8 +1049,8 @@ class PreviewPanel(PreviewToolbarMixin, MediaRendererMixin, DocsRendererMixin,
 
     # → REF PAN-DOC-14
     def _scale_step(self, i, gen):
-        # Stale pass – a newer resize or a clear ran.
-        if gen != self._img_scale_gen:
+        # Stale pass – a newer resize, clear, or panel teardown ran.
+        if self._destroyed or gen != self._img_scale_gen:
             return False
         items = self._scale_items or []
         if i >= len(items):
@@ -1482,16 +1487,17 @@ class PreviewPanel(PreviewToolbarMixin, MediaRendererMixin, DocsRendererMixin,
         if getattr(self, "_aux_outer_hid", None) is not None:
             try:
                 paned = self._host_paned()
-                if paned is not None:
-                    paned.handler_disconnect(self._aux_outer_hid)
+                if (paned is not None
+                        and paned.handler_is_connected(self._aux_outer_hid)):
+                    paned.disconnect(self._aux_outer_hid)
             except Exception:
                 pass
             self._aux_outer_hid = None
         # 1.2.5: drop a pending calibration hook as well.
         if getattr(self, "_aux_calib_hid", None) is not None:
             try:
-                self._aux_shell.handler_disconnect(
-                    self._aux_calib_hid)
+                if self._aux_shell.handler_is_connected(self._aux_calib_hid):
+                    self._aux_shell.disconnect(self._aux_calib_hid)
             except Exception:
                 pass
             self._aux_calib_hid = None
@@ -1524,6 +1530,34 @@ class PreviewPanel(PreviewToolbarMixin, MediaRendererMixin, DocsRendererMixin,
             except Exception as e:
                 dbg("panel/_on_panel_destroy: suppressed: %s" % e)
             self._font_scale_timer = None
+        self._font_wf = None
+        # B1: invalidate all queued idle/worker render passes, drop
+        # pixbuf/print WebView references, and cancel active Gio
+        # file monitors so destroyed panels leak no inotify watches
+        # or deferred callbacks.
+        self._img_scale_gen = getattr(self, "_img_scale_gen", 0) + 1
+        self._scale_items = []
+        self._pdf_gen = getattr(self, "_pdf_gen", 0) + 1
+        self._pdf_scale_gen = getattr(self, "_pdf_scale_gen", 0) + 1
+        self._pdf_src = None
+        self._pdf_imgs = None
+        self._pdf_scaled = None
+        self._pdf_box = None
+        self._pdf_scroll = None
+        self._tags_gen = getattr(self, "_tags_gen", 0) + 1
+        self._tags_store = None
+        self._md_print_view = None
+        self._md_print_base_uri = None
+        self._md_print_op = None
+        for mon_attr in ("_xbit_mon", "_dauerplay_mon"):
+            mon = getattr(self, mon_attr, None)
+            if mon is not None:
+                try:
+                    mon.cancel()
+                except Exception as e:
+                    dbg("panel/_on_panel_destroy: %s cancel suppressed: %s"
+                        % (mon_attr, e))
+                setattr(self, mon_attr, None)
         if self._playbin is not None:
             try:
                 self._playbin.get_bus().remove_signal_watch()
@@ -2297,7 +2331,7 @@ class PreviewPanel(PreviewToolbarMixin, MediaRendererMixin, DocsRendererMixin,
             dbg("panel/_update_rec_dot: suppressed: %s" % e)
 
 
-PREVIEWER_VERSION = "1.24.11"
+PREVIEWER_VERSION = "1.24.12"
 dbg("previewer_panel %s loaded (F28/F29/F31 core: dispatch, helpers, "
     "config; renderers and toolbar as mixins)"
     % PREVIEWER_VERSION)

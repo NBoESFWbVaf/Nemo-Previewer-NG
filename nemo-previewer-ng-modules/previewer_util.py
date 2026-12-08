@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """
 nemo-previewer-ng
-previewer_util.py – Version 1.24.11
+previewer_util.py – Version 1.24.12
 
 Shared helpers and constants: logging and diagnostics, step
 trace, type helpers, pixbuf and byte-reading helpers.
@@ -674,6 +674,9 @@ def center_window(win, width):
 
         def _force_size(_win=None):
             try:
+                in_dest = getattr(win, "in_destruction", None)
+                if callable(in_dest) and in_dest():
+                    return False
                 win.resize(width, height)
             except Exception as e:
                 dbg("util/center_window/_force_size: suppressed: %s" % e)
@@ -683,5 +686,5 @@ def center_window(win, width):
         dbg("util/center_window: suppressed: %s" % e)
 
 # Version: checked at load time by the entry point (previewer.py).
-PREVIEWER_VERSION = "1.24.11"
+PREVIEWER_VERSION = "1.24.12"
 dbg("previewer_util %s loaded" % PREVIEWER_VERSION)
