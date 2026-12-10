@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """
 nemo-previewer-ng
-previewer_panel.py – Version 1.24.24
+previewer_panel.py – Version 1.24.25
 
 Panel core: file-type dispatch, preview widgets and configuration;
 inherits the toolbar and renderer mixins and paints the panel
@@ -607,20 +607,8 @@ class PreviewPanel(PreviewToolbarMixin, MediaRendererMixin, DocsRendererMixin,
         # The open button moved to the bottom toolbar (1.24.1, F93:
         # leftmost position there). The hide button stays in Nemo's
         # title bar as the preview toggle (→ REF ENT-TOGGLE-1).
-        # F97 (user wish): the right-hand reset button (former F63)
-        # is BACK – one click returns the column to the configured
-        # width, alongside the stateful arrow (→ REF PAN-MAXW-2/3).
-        btn_width = Gtk.Button.new_from_icon_name(
-            pick_icon(("sidebar-collapse-right-symbolic",
-                       "arrow-right-symbolic", "go-next-symbolic",
-                       "arrow-right"),
-                      "go-next"),
-            Gtk.IconSize.BUTTON)
-        btn_width.set_tooltip_text(
-            _("Reset preview column to configured width"))
-        btn_width.set_relief(Gtk.ReliefStyle.NONE)
-        btn_width.connect("clicked", self._on_reset_width_clicked)
-        header.pack_end(btn_width, False, False, 0)
+        # The stateful arrow on the left handles both expanding and
+        # resetting the column width (right reset arrow removed in 1.24.25).
 
         self.pack_start(header, False, False, 0)
         self._separator = Gtk.Separator(orientation=Gtk.Orientation.HORIZONTAL)
@@ -2729,7 +2717,7 @@ class PreviewPanel(PreviewToolbarMixin, MediaRendererMixin, DocsRendererMixin,
             dbg("panel/_update_rec_dot: suppressed: %s" % e)
 
 
-PREVIEWER_VERSION = "1.24.24"
+PREVIEWER_VERSION = "1.24.25"
 dbg("previewer_panel %s loaded (F28/F29/F31 core: dispatch, helpers, "
     "config; renderers and toolbar as mixins)"
     % PREVIEWER_VERSION)
