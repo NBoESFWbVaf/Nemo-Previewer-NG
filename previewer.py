@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """
 nemo-previewer-ng
-previewer.py – Version 1.24.20
+previewer.py – Version 1.24.21
 
 Entry point and Nemo integration: injects the preview panel into
 every Nemo window, loads the seven modules from the
@@ -34,7 +34,7 @@ if os.path.isdir(_MODDIR) and _MODDIR not in sys.path:
 
 from previewer_util import (
     _,
-    dbg, diag, VERBOSE_DIAG,
+    dbg, diag, VERBOSE_DIAG, debug_log_active,
     walk, type_name,
     PANEL_WIDTH, POLL_MS,
     pick_icon,
@@ -55,7 +55,7 @@ from previewer_panel import PreviewPanel
 
 # PREVIEWER_VERSION must be identical in all eight modules; the entry
 # point checks loaded modules and warns about outdated copies.
-PREVIEWER_VERSION = "1.24.20"
+PREVIEWER_VERSION = "1.24.21"
 import previewer_util
 import previewer_select
 import previewer_panel
@@ -88,6 +88,7 @@ class PanelState:
         self.view = None
         self.view_handlers = []
         self.poll_id = 0
+        self._refresh_idle_id = 0
         self.destroyed = False
         self.last_sel = None
         self.pos_pending = True
@@ -98,6 +99,11 @@ class PanelState:
         # F46 X (0.34.1): paint the Paned handle window – in light mode
         # the left edge otherwise showed black.
         self.hpaned.connect("draw", self._on_hpaned_draw)
+        # P3: track shell visibility from creation so Ctrl+Alt+P works
+        # even without a toolbar toggle button and refreshes immediately
+        # when the panel is unhidden.
+        self.panel.aux_shell.connect(
+            "notify::visible", self._on_panel_visibility)
 
     # → REF ENT-DOC-2
     def _install_toolbar_toggle(self):
@@ -146,9 +152,6 @@ class PanelState:
         btn.connect("toggled", self._on_toolbar_toggle)
         self.toggle_btn = btn
         pack(btn)
-        # Track state when the panel is toggled elsewhere (Ctrl+Alt+P,
-        # show_at_start setting).
-        self.panel.aux_shell.connect("notify::visible", self._on_panel_visibility)
         try:
             self.window._previewer_toggle = btn
         except Exception as e:
@@ -208,7 +211,13 @@ class PanelState:
         if self.destroyed:
             return
         try:
-            self.toggle_btn.set_active(panel.get_visible())
+            visible = bool(panel.get_visible())
+            if self.toggle_btn is not None:
+                self.toggle_btn.set_active(visible)
+            if visible:
+                # P3: selection polling pauses while hidden; catch up
+                # immediately when the user shows the panel again.
+                _refresh_soon(self)
         except Exception as e:
             dbg("previewer/_on_panel_visibility: suppressed: %s" % e)
 
@@ -246,22 +255,50 @@ def _uri_to_dir(uri):
             return None
 
 
+def _live_view(st):
+    # P3: O(1) steady-state check – if the cached NemoView is still
+    # mapped, realized, and living inside our attached HPaned, skip
+    # walking the entire Nemo window widget tree.
+    v = st.view
+    if v is not None:
+        try:
+            if (v.get_mapped() and v.get_realized()
+                    and st.hpaned.get_parent() is not None
+                    and v.is_ancestor(st.hpaned)):
+                return v
+        except Exception:
+            pass
+    return find_view(st.window)
+
+
 # → REF ENT-DOC-10
 def _reconcile(st):
+    # P3: fast-path for steady state (returns the live view so _poll
+    # passes it straight to _refresh without walking the window twice).
+    v = st.view
+    if v is not None:
+        try:
+            if (v.get_mapped() and v.get_realized()
+                    and st.hpaned.get_parent() is not None
+                    and v.is_ancestor(st.hpaned)):
+                return v
+        except Exception:
+            pass
+
     window = st.window
     view = find_view(window)
     if view is None:
-        return
+        return None
 
     try:
         kids = window.get_children()
     except Exception:
-        return
+        return None
     top_box = kids[0] if kids else None
     if not isinstance(top_box, Gtk.Container):
         dbg("Injection: unexpected window structure (%s)"
             % type_name(top_box))
-        return
+        return None
 
     # Injection target: the widget DIRECTLY under the main box on the
     # path up from the view – found by following parent pointers.
@@ -282,19 +319,19 @@ def _reconcile(st):
             node = node.get_parent()
         dbg("Injection: view not under main box – chain: %s"
             % " < ".join(chain))
-        return
+        return None
 
     # If the view already sits under our HPaned, the found node IS our
     # own HPaned – already injected; re-injecting would destroy the tree.
     if target is st.hpaned:
         st._view_ok(view)
-        return
+        return view
 
     # Already correctly injected?
     if (st.hpaned.get_parent() is top_box
             and st.hpaned.get_child1() is target):
         st._view_ok(view)
-        return
+        return view
 
     # Inject anew: undo the old state
     _detach(st)
@@ -320,7 +357,7 @@ def _reconcile(st):
                 dbg("Injection: grid props unreadable "
                     "(%r, %r, %r, %r) – aborted, Nemo untouched"
                     % (left, top, width, height))
-                return
+                return None
             top_box.remove(target)
             st.hpaned.pack1(target, True, False)
             st.hpaned.pack2(st.panel.aux_shell, False, False)
@@ -328,7 +365,7 @@ def _reconcile(st):
         else:
             dbg("Injection: main box neither Box nor Grid (%s)"
                 % type_name(top_box))
-            return
+            return None
         st.pos_pending = True
         st.hpaned.show()
         st.panel.aux_shell.show_all()
@@ -341,9 +378,10 @@ def _reconcile(st):
             % type_name(target))
     except Exception:
         traceback.print_exc()
-        return
+        return None
 
     st._view_ok(view)
+    return view
 
 
 # → REF ENT-DOC-11
@@ -508,20 +546,35 @@ def _view_ok(self, view):
 PanelState._view_ok = _view_ok
 
 
-def _refresh(st):
+def _refresh(st, view=None):
     try:
-        # Always look up the LIVE view: st.view may point to an
-        # already torn-down slot after a folder change.
-        view = find_view(st.window)
+        if st.destroyed:
+            return
+        # P3: when the injected panel is hidden and no audio playback
+        # or Dauerplay is active, skip selection polling and rendering
+        # until the user reveals the panel again.
+        try:
+            if (st.hpaned.get_parent() is not None
+                    and not st.panel.aux_shell.get_visible()
+                    and not getattr(st.panel, "_dauerplay", False)
+                    and not getattr(st.panel, "_progress_timer", 0)):
+                return
+        except Exception:
+            pass
+        # Reuse the view already resolved by _reconcile, or check the
+        # cached live view before falling back to a full window walk.
+        if view is None:
+            view = _live_view(st)
         if view is None:
             return
         names, strategy = SelectionReader.read(view, st.dir_path)
         # Diagnostics per concrete view type, not once per window:
         # Nemo may swap ListView for IconView on view switches.
-        diag_key = "_selection_diag_" + type_name(view)
-        if not getattr(st, diag_key, False):
-            setattr(st, diag_key, True)
-            _dump_widget_tree(view)
+        if VERBOSE_DIAG:
+            diag_key = "_selection_diag_" + type_name(view)
+            if not getattr(st, diag_key, False):
+                setattr(st, diag_key, True)
+                _dump_widget_tree(view)
         if names is None:
             # No strategy could read – throttled debug message
             now = GLib.get_monotonic_time()
@@ -530,7 +583,13 @@ def _refresh(st):
                 dbg("Selection unreadable (view: %s)" % type_name(view))
             return
         if names != st.last_sel:
-            dbg("Selection changed: %r (via %s)" % (names, strategy))
+            if debug_log_active():
+                if len(names) > 8:
+                    dbg("Selection changed: %r … (%d total, via %s)"
+                        % (names[:5], len(names), strategy))
+                else:
+                    dbg("Selection changed: %r (via %s)"
+                        % (names, strategy))
             st.last_sel = names
             st.panel.set_selection(names, st.dir_path)
     except Exception:
@@ -539,7 +598,17 @@ def _refresh(st):
 
 # → REF ENT-DOC-15
 def _refresh_soon(st):
-    GLib.idle_add(lambda: (None if st.destroyed else _refresh(st), False)[1])
+    # P3: coalesce rapid signal bursts into a single idle pass.
+    if st.destroyed or st._refresh_idle_id:
+        return
+
+    def _run():
+        st._refresh_idle_id = 0
+        if not st.destroyed:
+            _refresh(st)
+        return False
+
+    st._refresh_idle_id = GLib.idle_add(_run)
 
 
 # → REF ENT-DOC-16
@@ -548,8 +617,8 @@ def _poll(st):
         st.poll_id = 0
         return False
     try:
-        _reconcile(st)
-        _refresh(st)
+        view = _reconcile(st)
+        _refresh(st, view=view)
     except Exception:
         traceback.print_exc()
     return True
@@ -566,6 +635,12 @@ def _on_window_destroyed(window, st):
         st.poll_id = 0
     except Exception as e:
         dbg("previewer/_on_window_destroyed: suppressed: %s" % e)
+    try:
+        if st._refresh_idle_id:
+            GLib.source_remove(st._refresh_idle_id)
+        st._refresh_idle_id = 0
+    except Exception as e:
+        dbg("previewer/_on_window_destroyed: refresh idle suppressed: %s" % e)
     try:
         for obj, hid in st.view_handlers:
             try:
@@ -608,8 +683,8 @@ def _on_crowbar_placed(crowbar, window, uri, tries):
     if crowbar.get_parent() is None:
         tries[0] += 1
         return tries[0] < 40  # not placed yet → keep waiting
-    _reconcile(st)
-    _refresh(st)
+    view = _reconcile(st)
+    _refresh(st, view=view)
     return False
 
 
@@ -617,6 +692,11 @@ def _on_crowbar_placed(crowbar, window, uri, tries):
 
 # → REF ENT-DOC-19
 def _is_desktop_window(window):
+    # P3: a window that already owns a PanelState was verified as a
+    # normal browser window – skip walking its full widget tree on
+    # every folder navigation.
+    if getattr(window, "_previewer_state", None) is not None:
+        return False
     name = type_name(window)
     # Cinnamon/Nemo versions differ in their concrete type names.
     if "desktop" in name.lower():

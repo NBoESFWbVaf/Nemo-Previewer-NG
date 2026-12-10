@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """
 nemo-previewer-ng
-previewer_select.py – Version 1.24.20
+previewer_select.py – Version 1.24.21
 
 Selection detection: reads the currently selected file from the
 Nemo view via selection signals, vtable access and GTK/ATK
@@ -26,7 +26,36 @@ _HERE = os.path.dirname(os.path.abspath(__file__))
 if _HERE not in sys.path:
     sys.path.insert(0, _HERE)
 
-from previewer_util import dbg, diag, type_name, walk
+from previewer_util import dbg, diag, VERBOSE_DIAG, type_name, walk
+
+# P3: pre-bind C function types and PyCapsule helpers once at module
+# load instead of allocating ctypes type objects on every poll tick.
+_C_PTR_TO_PTR_FN = ctypes.CFUNCTYPE(ctypes.c_void_p, ctypes.c_void_p)
+_PYCAPSULE_FUNCS = None
+_NEMO_VIEW_GTYPE_UNSET = object()
+_NEMO_VIEW_GTYPE = _NEMO_VIEW_GTYPE_UNSET
+_SIGNAL_CACHE = {}
+_ATK_NODE_BUDGET = 400
+
+
+def _pycapsule_funcs():
+    global _PYCAPSULE_FUNCS
+    if _PYCAPSULE_FUNCS is not None:
+        return _PYCAPSULE_FUNCS
+    try:
+        get_pointer = ctypes.pythonapi.PyCapsule_GetPointer
+        get_pointer.argtypes = [ctypes.py_object, ctypes.c_char_p]
+        get_pointer.restype = ctypes.c_void_p
+    except Exception:
+        get_pointer = None
+    try:
+        get_name = ctypes.pythonapi.PyCapsule_GetName
+        get_name.argtypes = [ctypes.py_object]
+        get_name.restype = ctypes.c_char_p
+    except Exception:
+        get_name = None
+    _PYCAPSULE_FUNCS = (get_pointer, get_name)
+    return _PYCAPSULE_FUNCS
 
 
 # → REF SEL-DOC-1
@@ -41,21 +70,19 @@ def _gobject_pointer(widget):
     # Variant 1: some PyGObject builds return the address directly.
     if isinstance(capsule, int):
         return capsule
+    get_pointer, get_name = _pycapsule_funcs()
+    if get_pointer is None:
+        return None
     try:
-        get_pointer = ctypes.pythonapi.PyCapsule_GetPointer
-        get_pointer.argtypes = [ctypes.py_object, ctypes.c_char_p]
-        get_pointer.restype = ctypes.c_void_p
         # Try with the exact name first …
-        try:
-            get_name = ctypes.pythonapi.PyCapsule_GetName
-            get_name.argtypes = [ctypes.py_object]
-            get_name.restype = ctypes.c_char_p
-            name = get_name(capsule)
-            ptr = get_pointer(capsule, name)
-            if ptr:
-                return ptr
-        except Exception as e:
-            dbg("select/_gobject_pointer: suppressed: %s" % e)
+        if get_name is not None:
+            try:
+                name = get_name(capsule)
+                ptr = get_pointer(capsule, name)
+                if ptr:
+                    return ptr
+            except Exception as e:
+                dbg("select/_gobject_pointer: suppressed: %s" % e)
         # … then nameless (a NULL name only accepts nameless capsules).
         return get_pointer(capsule, None)
     except Exception:
@@ -67,8 +94,7 @@ def _read_cptr(addr, offset=0):
     if not addr:
         return None
     try:
-        return ctypes.cast(
-            addr + offset, ctypes.POINTER(ctypes.c_void_p)).contents.value
+        return ctypes.c_void_p.from_address(addr + offset).value
     except Exception:
         return None
 
@@ -193,7 +219,7 @@ def _name_from_uri(uri):
 
 
 # → REF SEL-DOC-7
-def _iface_file_name(api, file_ptr):
+def _iface_file_name(api, file_ptr, ranges=None):
     try:
         file_class = _read_cptr(file_ptr)             # GTypeInstance.g_class
         if not file_class:
@@ -201,13 +227,13 @@ def _iface_file_name(api, file_ptr):
         iface = api["iface_peek"](file_class, api["iface_gtype"])
         if not iface:
             return ""
-        ranges = _nemo_addr_ranges()
+        if ranges is None:
+            ranges = _nemo_addr_ranges()
         if ranges is None:
             return ""
-        str_fn_t = ctypes.CFUNCTYPE(ctypes.c_void_p, ctypes.c_void_p)
         name_ptr = _read_cptr(iface, api["iface_name_off"])
         if name_ptr and _ptr_in_nemo(ranges, name_ptr):
-            raw = ctypes.cast(name_ptr, str_fn_t)(file_ptr)
+            raw = ctypes.cast(name_ptr, _C_PTR_TO_PTR_FN)(file_ptr)
             if raw:
                 try:
                     return ctypes.string_at(raw).decode("utf-8", "replace")
@@ -215,7 +241,7 @@ def _iface_file_name(api, file_ptr):
                     api["g_free"](raw)
         uri_ptr = _read_cptr(iface, api["iface_uri_off"])
         if uri_ptr and _ptr_in_nemo(ranges, uri_ptr):
-            raw = ctypes.cast(uri_ptr, str_fn_t)(file_ptr)
+            raw = ctypes.cast(uri_ptr, _C_PTR_TO_PTR_FN)(file_ptr)
             if raw:
                 try:
                     uri = ctypes.string_at(raw).decode("utf-8", "replace")
@@ -275,15 +301,14 @@ def _vtable_selection_names(view):
             return None, False
         # 0.9.2: wildcall guard – the pointer gets CALLED and must
         # therefore lie inside Nemo.
-        if not _ptr_in_nemo(_nemo_addr_ranges(), peek_ptr):
+        ranges = _nemo_addr_ranges()
+        if not _ptr_in_nemo(ranges, peek_ptr):
             if not _NATIVE_VTABLE_BROKEN:
                 dbg("VTable API: peek_selection pointer outside "
                     "the Nemo libraries – disabled")
             _NATIVE_VTABLE_BROKEN = True
             return None, False
-        peek = ctypes.cast(
-            peek_ptr,
-            ctypes.CFUNCTYPE(ctypes.c_void_p, ctypes.c_void_p))
+        peek = ctypes.cast(peek_ptr, _C_PTR_TO_PTR_FN)
         node = peek(ptr)
     except Exception as exc:
         if not _NATIVE_VTABLE_BROKEN:
@@ -294,14 +319,19 @@ def _vtable_selection_names(view):
 
     names = []
     seen = set()
+    saw_items = 0
     limit = 0
+    ptr_size = api["ptr_size"]
+    is_a = api["is_a"]
+    file_gtype = api["file_gtype"]
     while node and node not in seen and limit < 4096:
         seen.add(node)
         data = _read_cptr(node)                     # GList.data = NemoFile*
         if data:
+            saw_items += 1
             # Sanity check: the instance must really be a NemoFile (the
             # GType lives in the class, hence g_type_check_instance_is_a).
-            if not api["is_a"](data, api["file_gtype"]):
+            if not is_a(data, file_gtype):
                 if not _NATIVE_VTABLE_BROKEN:
                     dbg("VTable API: selection item not a NemoFile – "
                         "disabled")
@@ -309,11 +339,15 @@ def _vtable_selection_names(view):
                 return None, False
             # 0.9.1: name/URI via the shared interface helper
             # (previously implemented identically inline).
-            name = _iface_file_name(api, data)
+            name = _iface_file_name(api, data, ranges=ranges)
             if name:
                 names.append(name)
-        node = _read_cptr(node, api["ptr_size"])     # GList.next
+        node = _read_cptr(node, ptr_size)           # GList.next
         limit += 1
+    if saw_items > 0 and not names:
+        # P3: non-empty GList whose names could not be extracted – let
+        # fallback readers try instead of claiming an empty selection.
+        return None, False
     return names, True
 
 
@@ -332,6 +366,8 @@ def _nemo_file_name_from_ptr(file_ptr):
 
 # → REF SEL-DOC-10
 def _dump_widget_tree(view, max_widgets=100):
+    if not VERBOSE_DIAG:
+        return
     diag("Widget tree dump starts")
     count = 0
     for w in walk(view):
@@ -391,13 +427,16 @@ def _signals_of_gtype(gtype):
 
 # → REF SEL-DOC-12
 def selection_signals(widget):
-    names = []
     try:
-        t = widget.__gtype__
+        root_t = widget.__gtype__
     except Exception:
-        return names
+        return []
+    cached = _SIGNAL_CACHE.get(root_t)
+    if cached is not None:
+        return list(cached)
+    names = []
     seen = set()
-    queue = [t]
+    queue = [root_t]
     while queue:
         t = queue.pop(0)
         if t is None or t in seen:
@@ -417,7 +456,10 @@ def selection_signals(widget):
                 queue.append(parent)
         except Exception as e:
             dbg("select/selection_signals: suppressed: %s" % e)
-    return sorted(names)
+    res = tuple(sorted(names))
+    if len(_SIGNAL_CACHE) < 256:
+        _SIGNAL_CACHE[root_t] = res
+    return list(res)
 
 
 # → REF SEL-DOC-13
@@ -461,16 +503,21 @@ def _atk_selection_objects(view, max_depth=12):
     root = _a11y_root(view)
     if root is None:
         return implementors
+    budget = [_ATK_NODE_BUDGET]
 
     def collect(acc, depth):
-        if acc is None or depth > max_depth or len(implementors) >= 8:
+        if (acc is None or depth > max_depth or len(implementors) >= 8
+                or budget[0] <= 0):
             return
+        budget[0] -= 1
         try:
             acc.get_selection_count()
             implementors.append(acc)   # implements AtkSelection
         except Exception:
             pass
         for child in _atk_children(acc):
+            if budget[0] <= 0 or len(implementors) >= 8:
+                break
             collect(child, depth + 1)
 
     collect(root, 0)
@@ -479,6 +526,7 @@ def _atk_selection_objects(view, max_depth=12):
 
 # → REF SEL-DOC-16
 def is_nemo_view(w):
+    global _NEMO_VIEW_GTYPE
     name = type_name(w)
     # NemoDesktopIconView belongs to the desktop background, not to a
     # normal file browser window – never inject a panel there.
@@ -490,9 +538,10 @@ def is_nemo_view(w):
                 "NemoSearchRecentTreeView", "NemoQueryEditor"):
         return False
     try:
-        vt = GObject.type_from_name("NemoView")
-        if vt:
-            return GObject.type_is_a(w.__gtype__, vt)
+        if _NEMO_VIEW_GTYPE is _NEMO_VIEW_GTYPE_UNSET:
+            _NEMO_VIEW_GTYPE = GObject.type_from_name("NemoView")
+        if _NEMO_VIEW_GTYPE:
+            return GObject.type_is_a(w.__gtype__, _NEMO_VIEW_GTYPE)
     except Exception as e:
         dbg("select/is_nemo_view: suppressed: %s" % e)
     return False
@@ -542,9 +591,23 @@ class SelectionReader:
             except Exception:
                 names = None
             if names:
+                if source == "nemo-vtable":
+                    # P3: peek_selection returns live NemoFile* entries
+                    # directly; avoid O(N) os.path.exists() stats on
+                    # large multi-selections (e.g. Ctrl+A).
+                    clean = [n.strip() for n in names if (n or "").strip()]
+                    if clean:
+                        return clean, source
+                    continue
                 return SelectionReader._filter(names, dir_path), source
-            if names == [] and empty_source is None:
-                empty_source = source
+            if names == []:
+                if source == "nemo-vtable":
+                    # P3: authoritative empty GList from NemoView –
+                    # stop immediately instead of walking IconView,
+                    # TreeView, and 3x ATK trees on every poll tick.
+                    return [], source
+                if empty_source is None:
+                    empty_source = source
         if empty_source is not None:
             return [], empty_source
         return None, None
@@ -599,7 +662,7 @@ class SelectionReader:
                 names = []
                 if model is None:
                     continue
-                for path in paths:
+                for path in paths[:4096]:
                     try:
                         it = model.get_iter(path)
                     except Exception:
@@ -655,10 +718,12 @@ class SelectionReader:
         if root is None:
             return None
         selected = []
+        budget = [_ATK_NODE_BUDGET]
 
         def rec(acc, depth):
-            if acc is None or depth > 12:
+            if acc is None or depth > 12 or budget[0] <= 0:
                 return
+            budget[0] -= 1
             name = ""
             try:
                 name = acc.get_name() or ""
@@ -673,6 +738,8 @@ class SelectionReader:
                 except Exception:
                     pass
             for child in _atk_children(acc):
+                if budget[0] <= 0:
+                    break
                 rec(child, depth + 1)
 
         rec(root, 0)
@@ -687,10 +754,13 @@ class SelectionReader:
         if root is None:
             return None
         hits = []
+        budget = [_ATK_NODE_BUDGET]
 
         def rec(acc, depth):
-            if acc is None or depth > 12 or len(hits) > 1:
+            if (acc is None or depth > 12 or len(hits) > 1
+                    or budget[0] <= 0):
                 return
+            budget[0] -= 1
             focused, name = False, ""
             try:
                 name = (acc.get_name() or "").strip()
@@ -703,6 +773,8 @@ class SelectionReader:
                     os.path.join(dir_path, name)):
                 hits.append(name)
             for child in _atk_children(acc):
+                if len(hits) > 1 or budget[0] <= 0:
+                    break
                 rec(child, depth + 1)
 
         rec(root, 0)
@@ -803,7 +875,7 @@ class SelectionReader:
                     except Exception as e:
                         dbg("select/_read_tree: suppressed: %s" % e)
                     names = []
-                    for p in paths:
+                    for p in paths[:4096]:
                         try:
                             it = model.get_iter(p)
                         except Exception:
@@ -819,5 +891,5 @@ class SelectionReader:
 
 
 # Version: checked at load time by the entry point (previewer.py).
-PREVIEWER_VERSION = "1.24.20"
+PREVIEWER_VERSION = "1.24.21"
 dbg("previewer_select %s loaded" % PREVIEWER_VERSION)
