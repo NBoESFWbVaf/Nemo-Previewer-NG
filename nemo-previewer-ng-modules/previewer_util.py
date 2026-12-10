@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """
 nemo-previewer-ng
-previewer_util.py – Version 1.24.19
+previewer_util.py – Version 1.24.20
 
 Shared helpers and constants: logging and diagnostics, step
 trace, type helpers, pixbuf and byte-reading helpers.
@@ -328,11 +328,12 @@ DEFAULT_PREVIEW_MAX_WIDTH = 700    # preview column default max width (px; 0 = u
 POLL_MS = 500              # selection polling timer (safety net)
 MAX_TEXT_BYTES = 256 * 1024
 MAX_TEXT_LINES = 2000
-# P2: per-line display cap and GtkSourceView highlighting thresholds so
-# minified 256 KB single-line files never stall Pango or regex lexing.
-MAX_TEXT_LINE_CHARS = 4096
-SYNTAX_MAX_CHARS = 128 * 1024
-SYNTAX_MAX_LINE_CHARS = 2048
+# P2: per-line display cap and GtkSourceView highlighting thresholds –
+# generous enough for real HTML/source files with inline styles or SVGs
+# while still protecting against 256 KB minified single-line bundles.
+MAX_TEXT_LINE_CHARS = 16384
+SYNTAX_MAX_CHARS = MAX_TEXT_BYTES
+SYNTAX_MAX_LINE_CHARS = 16384
 MAX_IMAGE_HEIGHT = 1600
 # P1: directory and file-size scanning limits (prevent UI freezes on
 # huge folders or slow network mounts).
@@ -644,11 +645,50 @@ def format_seconds(sec):
     return "%d:%02d" % (sec // 60, sec % 60)
 
 
+# P2: genuinely ambiguous filename globs (e.g. .ts = MPEG-TS vs
+# TypeScript, .ogg = audio vs video container) – these still perform
+# a 512-byte non-blocking header sniff instead of trusting the glob alone.
+_AMBIGUOUS_GLOB_MIMES = frozenset((
+    "video/mp2t",
+    "application/ogg",
+))
+
+
+def _sniff_mime_head(path, basename, guessed):
+    # Non-blocking 512-byte regular-file read fed directly to
+    # Gio.content_type_guess() – avoids Gio.File/GFileInfo allocations
+    # and blocking 4 KB magic reads on slow filesystems.
+    fd = -1
+    try:
+        open_flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0)
+        fd = os.open(path, open_flags)
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return guessed
+        head = os.read(fd, 512)
+        if head:
+            sniffed, _u = Gio.content_type_guess(basename, head)
+            if isinstance(sniffed, str) and sniffed:
+                return sniffed
+    except Exception:
+        pass
+    finally:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+    return guessed
+
+
 # → REF UT-DOC-6
 def query_file_info(path):
-    # P1: single os.stat() fast-path – directories and special files
-    # (FIFOs, sockets, devices) never trigger GIO content sniffing, and
-    # regular files with a certain filename glob skip opening the file.
+    # P1/P2: single os.stat() + in-memory filename glob fast-path.
+    # Directories and special files (FIFOs, sockets, devices) never
+    # touch disk content; regular files with a known filename glob
+    # return immediately without opening the file (even when GIO flags
+    # uncertain=True due to data=None). Only extensionless, unknown,
+    # or genuinely ambiguous (.ts/.ogg) files sniff a 512-byte head.
     mime, size, mtime = "unknown", -1, -1
     try:
         st = os.stat(path)
@@ -667,25 +707,32 @@ def query_file_info(path):
             if stat.S_ISBLK(mode):
                 return "inode/blockdevice", size, mtime
             return "application/octet-stream", size, mtime
+        basename = os.path.basename(path)
         try:
-            guessed, uncertain = Gio.content_type_guess(
-                os.path.basename(path), None)
+            guessed, uncertain = Gio.content_type_guess(basename, None)
         except Exception:
             guessed, uncertain = None, True
-        if (isinstance(guessed, str) and guessed
-                and not uncertain
-                and guessed != "application/octet-stream"):
+        has_guess = (isinstance(guessed, str) and bool(guessed)
+                     and guessed != "application/octet-stream")
+        if has_guess and (not uncertain
+                          or guessed not in _AMBIGUOUS_GLOB_MIMES):
             return guessed, size, mtime
         if size == 0:
-            if (isinstance(guessed, str) and guessed
-                    and guessed != "application/octet-stream"):
+            if has_guess:
                 return guessed, size, mtime
             return "application/x-zerosize", size, mtime
+        sniffed = _sniff_mime_head(path, basename, guessed)
+        if isinstance(sniffed, str) and sniffed:
+            return sniffed, size, mtime
         f = Gio.File.new_for_path(path)
         info = f.query_info(
-            "standard::content-type",
+            "standard::fast-content-type",
             Gio.FileQueryInfoFlags.NONE, None)
-        mime = info.get_content_type() or guessed or mime
+        fast_mime = None
+        get_attr = getattr(info, "get_attribute_string", None)
+        if callable(get_attr):
+            fast_mime = get_attr("standard::fast-content-type")
+        mime = fast_mime or info.get_content_type() or guessed or mime
     except Exception as e:
         dbg("util/query_file_info: suppressed: %s" % e)
     return mime, size, mtime
@@ -811,9 +858,10 @@ def read_text_bounded(path, max_bytes=MAX_TEXT_BYTES,
             truncated = True
     if max_line_chars > 0 and len(text) > max_line_chars:
         trimmed = False
+        cut = max(1, max_line_chars - 2)
         for i, line in enumerate(parts):
             if len(line) > max_line_chars:
-                parts[i] = line[:max_line_chars] + " \u2026"
+                parts[i] = line[:cut] + " \u2026"
                 trimmed = True
         if trimmed:
             truncated = True
@@ -1112,8 +1160,7 @@ def build_text_view(view, text, font, markup, spacing=0):
     view.set_bottom_margin(8)
     buf = view.get_buffer()
     # P2: read-only previews need no undo stack or bracket-matching
-    # scans; bulk-inserting inside a non-undoable action saves memory
-    # and avoids extra signal churn on GtkSource.Buffer.
+    # scans on GtkSource.Buffer.
     set_undo = getattr(buf, "set_max_undo_levels", None)
     if callable(set_undo):
         try:
@@ -1126,32 +1173,16 @@ def build_text_view(view, text, font, markup, spacing=0):
             set_brackets(False)
         except Exception:
             pass
-    begin_no_undo = getattr(buf, "begin_not_undoable_action", None)
-    end_no_undo = getattr(buf, "end_not_undoable_action", None)
-    in_no_undo = False
-    if callable(begin_no_undo) and callable(end_no_undo):
-        try:
-            begin_no_undo()
-            in_no_undo = True
-        except Exception:
-            in_no_undo = False
-    try:
-        if markup is not None:
-            buf.insert_markup(buf.get_end_iter(), markup, -1)
-        else:
-            buf.set_text(text)
-        # F25: extra line spacing – ONE TextTag over the whole buffer,
-        # reapplied on every rebuild; the clipboard stays untouched.
-        if spacing:
-            tag = buf.create_tag("previewer-line-spacing",
-                                 pixels_above_lines=int(spacing))
-            buf.apply_tag(tag, buf.get_start_iter(), buf.get_end_iter())
-    finally:
-        if in_no_undo:
-            try:
-                end_no_undo()
-            except Exception:
-                pass
+    if markup is not None:
+        buf.insert_markup(buf.get_end_iter(), markup, -1)
+    else:
+        buf.set_text(text)
+    # F25: extra line spacing – ONE TextTag over the whole buffer,
+    # reapplied on every rebuild; the clipboard stays untouched.
+    if spacing:
+        tag = buf.create_tag("previewer-line-spacing",
+                             pixels_above_lines=int(spacing))
+        buf.apply_tag(tag, buf.get_start_iter(), buf.get_end_iter())
     scroll = Gtk.ScrolledWindow()
     scroll.set_policy(Gtk.PolicyType.AUTOMATIC, Gtk.PolicyType.AUTOMATIC)
     scroll.set_shadow_type(Gtk.ShadowType.IN)
@@ -1185,5 +1216,5 @@ def center_window(win, width):
         dbg("util/center_window: suppressed: %s" % e)
 
 # Version: checked at load time by the entry point (previewer.py).
-PREVIEWER_VERSION = "1.24.19"
+PREVIEWER_VERSION = "1.24.20"
 dbg("previewer_util %s loaded" % PREVIEWER_VERSION)

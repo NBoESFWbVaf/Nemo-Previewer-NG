@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """
 nemo-previewer-ng
-previewer_panel.py – Version 1.24.19
+previewer_panel.py – Version 1.24.20
 
 Panel core: file-type dispatch, preview widgets and configuration;
 inherits the toolbar and renderer mixins and paints the panel
@@ -93,11 +93,25 @@ _SOURCE_SCHEME_IDS = None
 _TEXT_EXTRAS = {
     '.py', '.sh', '.bash', '.zsh', '.js', '.ts', '.json', '.yaml', '.yml',
     '.toml', '.ini', '.cfg', '.conf', '.csv', '.log', '.md', '.rst',
-    '.css', '.html', '.xml', '.patch', '.diff', '.desktop', '.service',
-    '.gitignore', '.nemo_action', '.pyw', '.lua', '.pl', '.rb', '.go',
-    '.rs', '.c', '.h', '.cpp', '.hpp', '.java', '.sql', '.tex',
-    '.theme', '.old', '.bak', '.orig',
+    '.css', '.html', '.htm', '.xhtml', '.xml', '.patch', '.diff',
+    '.desktop', '.service', '.gitignore', '.nemo_action', '.pyw', '.lua',
+    '.pl', '.rb', '.go', '.rs', '.c', '.h', '.cpp', '.hpp', '.java',
+    '.sql', '.tex', '.theme', '.old', '.bak', '.orig',
 }
+# P2: fast-path extension sets for _is_heavy() so clicking light files
+# never invokes Gio.content_type_guess() before _render_inner().
+_HEAVY_EXTS = (
+    (".pdf",) + tuple(_OFFICE_EXTS)
+    + (".mp3", ".flac", ".ogg", ".opus", ".m4a", ".wav", ".wma",
+       ".mp4", ".mkv", ".webm", ".avi", ".mov", ".m4v", ".ogv")
+)
+_LIGHT_EXTS = frozenset(_TEXT_EXTRAS) | frozenset((
+    '.txt', '.markdown', '.eml', '.vcf', '.vcard', '.ldif', '.contact',
+    '.ics', '.tsv', '.tab', '.svg', '.png', '.jpg', '.jpeg', '.gif',
+    '.webp', '.bmp', '.ico', '.tif', '.tiff', '.heic', '.heif', '.hif',
+    '.avif', '.ttf', '.otf', '.ttc', '.woff', '.epub', '.fb2', '.mobi',
+    '.deb', '.rpm', '.zip', '.gz', '.bz2', '.xz', '.7z', '.tar', '.rar',
+))
 
 # B10: known-binary MIME types – the last-resort sniffer never
 # runs on them; they skip straight to the generic preview.
@@ -922,15 +936,15 @@ class PreviewPanel(PreviewToolbarMixin, MediaRendererMixin, DocsRendererMixin,
         return False
 
     def _is_heavy(self, path):
-        # F2/P1: heavy formats – PDF/Office parsing and GStreamer
-        # pipelines. Pure filename/glob check (zero disk I/O) avoids a
-        # duplicate query_file_info() call before _render_inner().
+        # F2/P1/P2: heavy formats – PDF/Office parsing and GStreamer
+        # pipelines. Pure filename/ext fast-path (zero disk I/O and zero
+        # GIO calls for common light extensions).
         lower = path.lower()
-        if lower.endswith((".pdf",) + tuple(_OFFICE_EXTS)
-                          + (".mp3", ".flac", ".ogg", ".opus",
-                             ".m4a", ".wav", ".wma", ".mp4", ".mkv",
-                             ".webm", ".avi", ".mov", ".m4v", ".ogv")):
+        if lower.endswith(_HEAVY_EXTS):
             return True
+        ext = os.path.splitext(lower)[1]
+        if ext in _LIGHT_EXTS:
+            return False
         try:
             mime, _uncertain = Gio.content_type_guess(
                 os.path.basename(path), None)
@@ -986,6 +1000,9 @@ class PreviewPanel(PreviewToolbarMixin, MediaRendererMixin, DocsRendererMixin,
         # F66 II: reset the media "more" title - a non-media
         # selection must not refresh the tags column (PAN-AUX-3).
         self._tags_title = None
+        # P2: track whether the currently rendered path is a regular file
+        # so _update_xbit_button avoids opening directories/special files.
+        self._last_is_reg = None
 
     def _show_placeholder(self):
         # F35: the former header is gone – the placeholder text in
@@ -1069,6 +1086,10 @@ class PreviewPanel(PreviewToolbarMixin, MediaRendererMixin, DocsRendererMixin,
             return
         is_dir = (mime == "inode/directory"
                   or (mime == "unknown" and os.path.isdir(path)))
+        self._last_is_reg = (
+            not is_dir and mime not in (
+                "inode/fifo", "inode/socket",
+                "inode/chardevice", "inode/blockdevice"))
 
         # F35: the former header fill (icon, name, type · size ·
         # modified date) is gone – the Nemo list shows all of that
@@ -1390,31 +1411,38 @@ class PreviewPanel(PreviewToolbarMixin, MediaRendererMixin, DocsRendererMixin,
 
     @staticmethod
     def _text_allows_syntax(text):
-        # P2: skip GtkSourceView regex highlighting on oversized or
-        # minified (ultra-long single-line) files to prevent UI freezes.
+        # P2: keep GtkSourceView active on normal text/HTML/source files
+        # up to SYNTAX_MAX_CHARS (256 KB) and SYNTAX_MAX_LINE_CHARS (16 KB),
+        # while skipping heavily minified bundles whose average line length
+        # is huge (or uncapped callers with > 16 KB lines).
         if not text:
             return True
-        if len(text) > SYNTAX_MAX_CHARS:
+        n = len(text)
+        if n > SYNTAX_MAX_CHARS:
             return False
-        if len(text) > SYNTAX_MAX_LINE_CHARS:
+        if n > SYNTAX_MAX_LINE_CHARS:
             pos = 0
-            n = len(text)
+            lines = 0
             while pos < n:
                 nl = text.find("\n", pos)
                 end = n if nl < 0 else nl
                 if end - pos > SYNTAX_MAX_LINE_CHARS:
                     return False
+                lines += 1
                 pos = end + 1
+            if n > 32768 and lines > 0 and (n // lines) > 2048:
+                return False
         return True
 
     # → REF PAN-DOC-20
     def _text_view(self, text, font="9", markup=None, linenumbers=False,
                    source_path=None):
         # F44/P2: highlight source code – only if GtkSourceView exists,
-        # text_syntax is on, the buffer is not oversized/minified, and
-        # a language is detected.
+        # text_syntax is on, the buffer is not a minified single-line
+        # blob, and a language is detected. Keep GtkSourceView's native
+        # lazy idle highlighting active instead of toggling it off/on
+        # around insertion (which forced an extra full-buffer pass).
         view = None
-        sbuf = None
         if (source_path is not None and HAVE_GTKSOURCE
                 and self._conf_text_syntax
                 and self._text_allows_syntax(text)):
@@ -1423,7 +1451,6 @@ class PreviewPanel(PreviewToolbarMixin, MediaRendererMixin, DocsRendererMixin,
                 try:
                     view = GtkSource.View()
                     sbuf = GtkSource.Buffer()
-                    sbuf.set_highlight_syntax(False)
                     sbuf.set_language(lang)
                     sbuf.set_style_scheme(self._source_scheme())
                     view.set_buffer(sbuf)
@@ -1433,17 +1460,10 @@ class PreviewPanel(PreviewToolbarMixin, MediaRendererMixin, DocsRendererMixin,
                     dbg("Syntax highlighting unavailable (%s) – "
                         "showing plain text" % exc)
                     view = None
-                    sbuf = None
         if view is None:
             view = Gtk.TextView()
         scroll = build_text_view(view, text, font, markup,
                                   self._conf_text_line_spacing)
-        if sbuf is not None:
-            try:
-                sbuf.set_highlight_syntax(True)
-            except Exception as exc:
-                dbg("panel/_text_view: highlight enable suppressed: %s"
-                    % exc)
         if linenumbers:
             self._install_line_numbers(view, font,
                                        self._conf_text_line_spacing)
@@ -1476,21 +1496,27 @@ class PreviewPanel(PreviewToolbarMixin, MediaRendererMixin, DocsRendererMixin,
                 probe.set_font_description(fd)
         except Exception as e:
             dbg("panel/_install_line_numbers: suppressed: %s" % e)
-        # 0.16.1/P2: measure digit box ONCE and right-align inside the
-        # gutter so _on_draw needs zero per-line get_pixel_size() calls.
+        # 0.16.1/P2: measure digit widths ONCE without enabling Pango
+        # wrapping (set_width activates full line-breaking on every
+        # line). For tabular/monospace digits, _on_draw looks up the
+        # width in O(1) by digit count with zero get_pixel_size() calls.
         gutter_w, digit_h = probe.get_pixel_size()
         view.set_left_margin(gutter_w + 16)
-        right_aligned = False
+        digit_widths = {}
+        tabular = False
         try:
-            align_right = getattr(getattr(Pango, "Alignment", None),
-                                  "RIGHT", None)
-            if align_right is not None and gutter_w > 0:
-                probe.set_width(gutter_w * Pango.SCALE)
-                probe.set_alignment(align_right)
-                right_aligned = True
-        except Exception as e:
-            dbg("panel/_install_line_numbers: align suppressed: %s" % e)
-
+            probe.set_text("11111")
+            w1, _h1 = probe.get_pixel_size()
+            probe.set_text("88888")
+            w8, _h8 = probe.get_pixel_size()
+            if w1 > 0 and w1 == w8:
+                tabular = True
+                for k in range(1, 7):
+                    probe.set_text("0" * k)
+                    digit_widths[k] = probe.get_pixel_size()[0]
+        except Exception:
+            tabular = False
+        width_cache = {}
         reported = [False]
 
         def _on_draw(view, cr):
@@ -1527,7 +1553,7 @@ class PreviewPanel(PreviewToolbarMixin, MediaRendererMixin, DocsRendererMixin,
                 # than the text and so distinguishable.
                 cr.set_source_rgba(color.red, color.green, color.blue,
                                    color.alpha * 0.75)
-                draw_x = margin - gutter_w - 8
+                right_edge = margin - 8
                 steps = 0
                 while steps < 2500:
                     steps += 1
@@ -1535,17 +1561,27 @@ class PreviewPanel(PreviewToolbarMixin, MediaRendererMixin, DocsRendererMixin,
                     if y > y_end:
                         break
                     if y + h >= y_start:
-                        probe.set_text(str(it.get_line() + 1))
-                        if right_aligned:
-                            x_pos = draw_x
+                        label = str(it.get_line() + 1)
+                        probe.set_text(label)
+                        if tabular:
+                            pw = digit_widths.get(len(label))
+                            if pw is None:
+                                pw = probe.get_pixel_size()[0]
+                                digit_widths[len(label)] = pw
                             ph = digit_h
                         else:
-                            pw, ph = probe.get_pixel_size()
-                            x_pos = margin - pw - 8
+                            cached = width_cache.get(label)
+                            if cached is not None:
+                                pw, ph = cached
+                            else:
+                                pw, ph = probe.get_pixel_size()
+                                if len(width_cache) >= 256:
+                                    width_cache.clear()
+                                width_cache[label] = (pw, ph)
                         wy = y + y_off
                         # The number font is smaller – center it vertically
                         # on the text area, below the extra line spacing.
-                        Gtk.render_layout(ctx, cr, x_pos,
+                        Gtk.render_layout(ctx, cr, right_edge - pw,
                                           wy + spacing + max(
                                               (h - spacing - ph) // 2, 0),
                                           probe)
@@ -2656,7 +2692,7 @@ class PreviewPanel(PreviewToolbarMixin, MediaRendererMixin, DocsRendererMixin,
             dbg("panel/_update_rec_dot: suppressed: %s" % e)
 
 
-PREVIEWER_VERSION = "1.24.19"
+PREVIEWER_VERSION = "1.24.20"
 dbg("previewer_panel %s loaded (F28/F29/F31 core: dispatch, helpers, "
     "config; renderers and toolbar as mixins)"
     % PREVIEWER_VERSION)
@@ -2916,7 +2952,12 @@ def _st_eml_html_test(path):
         return False, "html body not found"
     doc = _eml_html_doc(_eml_html_sanitize(body, _eml_cid_map(msg)))
     bad = []
-    if "default-src 'none'; img-src data:" not in doc:
+    if ("default-src 'none'" not in doc
+            or "script-src 'none'" not in doc
+            or "object-src 'none'" not in doc
+            or "base-uri 'none'" not in doc
+            or "form-action 'none'" not in doc
+            or "img-src data:" not in doc):
         bad.append("strict CSP missing")
     if "<!--" in doc:
         bad.append("html comment survived")

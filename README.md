@@ -4,7 +4,7 @@ A Python extension for the “Nemo” file browser that provides true file previ
 
 ## Status
 
-> *Version 1.24.19 – for installation steps and package requirements see [INSTALL.md](INSTALL.md); the full history is in [changelog.md](changelog.md).*
+> *Version 1.24.20 – for installation steps and package requirements see [INSTALL.md](INSTALL.md); the full history is in [changelog.md](changelog.md).*
 
 ## What I Expect from a File Browser
 

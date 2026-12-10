@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """
 nemo-previewer-ng
-previewer_toolbar.py – Version 1.24.19
+previewer_toolbar.py – Version 1.24.20
 
 Panel toolbar and settings window: action bar, preview toggle,
 Ctrl+Alt+P shortcut and all preference widgets.
@@ -43,6 +43,20 @@ from previewer_render_text import HAVE_PANGOCAIRO, _PRINT_TEXT_EXTS
 # F81: file types the archive button handles – office documents,
 # PDF, EML and Markdown.
 _ARCHIVE_EXTS = set(_OFFICE_EXTS) | {".pdf", ".eml", ".md", ".markdown"}
+# P2: binary media/image/document/archive/font formats that cannot be
+# kernel-executable ELF or shebang scripts – skip opening them on click.
+_XBIT_SKIP_EXTS = frozenset(_OFFICE_EXTS) | frozenset((
+    ".pdf", ".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".ico",
+    ".tif", ".tiff", ".heic", ".heif", ".hif", ".avif", ".svg",
+    ".mp3", ".flac", ".ogg", ".opus", ".m4a", ".wav", ".wma",
+    ".mp4", ".mkv", ".webm", ".avi", ".mov", ".m4v", ".ogv",
+    ".epub", ".fb2", ".mobi", ".prc", ".azw", ".azw3",
+    ".ttf", ".otf", ".ttc", ".woff",
+    ".deb", ".rpm", ".zip", ".gz", ".bz2", ".xz", ".7z", ".tar", ".rar",
+    ".eml", ".md", ".markdown", ".html", ".htm", ".xhtml", ".css",
+    ".json", ".xml", ".csv", ".tsv", ".vcf", ".ics", ".db", ".sqlite",
+    ".sqlite3",
+))
 
 
 # =============================== Toolbar ====================================
@@ -833,30 +847,41 @@ class PreviewToolbarMixin:
         return True
 
     # → REF TB-DOC-19
-    def _xbit_candidate(self, path):
-        # F74/P1: only regular files the kernel can execute qualify:
-        # shebang scripts and ELF binaries (non-blocking 4-byte read
-        # after fstat S_ISREG so FIFOs/devices never hang Nemo).
+    def _xbit_probe(self, path):
+        # F74/P1/P2: single non-blocking open + fstat + 4-byte read
+        # returning (is_candidate, is_executable). Skips directories,
+        # special files, and non-executable media/document/markup
+        # extensions without touching disk.
         if not path:
-            return False
+            return False, False
+        if (path == getattr(self, "_path", None)
+                and getattr(self, "_last_is_reg", None) is False):
+            return False, False
+        ext = os.path.splitext(path.lower())[1]
+        if ext in _XBIT_SKIP_EXTS:
+            return False, False
         fd = -1
         try:
             open_flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0)
             fd = os.open(path, open_flags)
             st = os.fstat(fd)
             if not stat.S_ISREG(st.st_mode):
-                return False
+                return False, False
             head = os.read(fd, 4)
-            return head.startswith(b"\x7fELF") or head.startswith(b"#!")
+            is_cand = head.startswith(b"\x7fELF") or head.startswith(b"#!")
+            return is_cand, (is_cand and bool(st.st_mode & 0o111))
         except Exception as e:
-            dbg("toolbar/_xbit_candidate: suppressed: %s" % e)
-            return False
+            dbg("toolbar/_xbit_probe: suppressed: %s" % e)
+            return False, False
         finally:
             if fd >= 0:
                 try:
                     os.close(fd)
                 except OSError:
                     pass
+
+    def _xbit_candidate(self, path):
+        return self._xbit_probe(path)[0]
 
     @staticmethod
     def _xbit_add_mask(mode):
@@ -902,17 +927,18 @@ class PreviewToolbarMixin:
 
     # → REF TB-DOC-21
     def _update_xbit_button(self):
-        # F74/P1: single refresh point (render/toggle/monitor):
+        # F74/P1/P2: single refresh point (render/toggle/monitor):
         # visibility, tooltip, red state and the live file monitor.
-        # Computes candidate + execute bit once and passes it to
-        # _update_run_buttons so every selection click opens the file
-        # at most once.
+        # Uses _xbit_probe() (one fstat, zero extra stat/open) and
+        # passes executable state to _update_run_buttons.
         path = self._path
         on = False
         try:
-            if (path and len(self._names) == 1
-                    and self._xbit_candidate(path)):
-                on = bool(os.stat(path).st_mode & 0o111)
+            if path and len(self._names) == 1:
+                is_cand, on = self._xbit_probe(path)
+            else:
+                is_cand = False
+            if is_cand:
                 self._btn_xbit.show()
                 self._xbit_watch(path)
             else:
@@ -969,9 +995,8 @@ class PreviewToolbarMixin:
             on = False
             try:
                 path = self._path
-                if (path and len(self._names) == 1
-                        and self._xbit_candidate(path)):
-                    on = bool(os.stat(path).st_mode & 0o111)
+                if path and len(self._names) == 1:
+                    _is_cand, on = self._xbit_probe(path)
             except Exception as e:
                 dbg("toolbar/_update_run_buttons: suppressed: %s" % e)
         if on:
@@ -1173,7 +1198,7 @@ class PreviewToolbarMixin:
             self._btn_archive.hide()
 
 
-PREVIEWER_VERSION = "1.24.19"
+PREVIEWER_VERSION = "1.24.20"
 dbg("previewer_toolbar %s loaded (F29: action bar, settings dialog, "
     "Ctrl+Alt+P shortcut as its own mixin)"
     % PREVIEWER_VERSION)
