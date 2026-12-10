@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """
 nemo-previewer-ng
-previewer_render_docs.py – Version 1.24.22
+previewer_render_docs.py – Version 1.24.23
 
 Document renderers: PDF as scrollable pages, office documents
 via LibreOffice background conversion with caching.
@@ -36,7 +36,7 @@ if _HERE not in sys.path:
 
 from previewer_util import (
     _,
-    dbg,
+    dbg, debug_log_active,
     MAX_IMAGE_HEIGHT,
     _zf_read_capped, _pixbuf_from_bytes,
     _xml_dtd_rejected,
@@ -65,10 +65,18 @@ except Exception:
 
 # LibreOffice conversion cache: ~/.cache/previewer/<hash>.pdf
 # → REF DOC-DOC-1
+_OFFICE_CACHE_DIR_PAIR = (None, None)
+
+
 def office_cache_dir():
-    d = os.path.join(GLib.get_user_cache_dir(), "previewer")
+    global _OFFICE_CACHE_DIR_PAIR
+    base = GLib.get_user_cache_dir()
+    if _OFFICE_CACHE_DIR_PAIR[0] == base and _OFFICE_CACHE_DIR_PAIR[1]:
+        return _OFFICE_CACHE_DIR_PAIR[1]
+    d = os.path.join(base, "previewer")
     try:
         os.makedirs(d, exist_ok=True)
+        _OFFICE_CACHE_DIR_PAIR = (base, d)
     except Exception as e:
         dbg("docs/office_cache_dir: suppressed: %s" % e)
     return d
@@ -79,6 +87,28 @@ def office_cache_path(path):
     key = hashlib.sha1(
         os.path.abspath(path).encode("utf-8", "replace")).hexdigest()
     return os.path.join(office_cache_dir(), key + ".pdf")
+
+
+def _office_cache_store(src_pdf, dst_pdf):
+    # P4: publish converted PDF atomically into the cache directory so a
+    # second Nemo window can never open a partially copied EXDEV file.
+    cache_dir = os.path.dirname(dst_pdf) or office_cache_dir()
+    fd, tmp_dst = tempfile.mkstemp(
+        prefix=".tmp-", suffix=".pdf", dir=cache_dir)
+    try:
+        with os.fdopen(fd, "wb") as out_fh, open(src_pdf, "rb") as in_fh:
+            shutil.copyfileobj(in_fh, out_fh, 256 * 1024)
+        os.replace(tmp_dst, dst_pdf)
+    except Exception:
+        try:
+            os.unlink(tmp_dst)
+        except OSError:
+            pass
+        raise
+    try:
+        os.unlink(src_pdf)
+    except OSError:
+        pass
 
 
 # F70/P1: total size cap and bounded scan limits of the conversion cache.
@@ -146,6 +176,10 @@ _OFFICE_TEXT_ENTRIES = (
     "word/document.xml",                              # OOXML (Text)
 )
 _OFFICE_MAX_TEXT_CHARS = 4000
+_OFFICE_TEXT_COLLECT_CAP = _OFFICE_MAX_TEXT_CHARS * 2
+_OFFICE_WS_RE = re.compile(r"[ \t]+")
+_OFFICE_NL_RE = re.compile(r"\n{3,}")
+_LITTLE_ENDIAN = (sys.byteorder == "little")
 
 
 # → REF DOC-DOC-3
@@ -165,17 +199,23 @@ def _extract_office_text(zf, names):
     except Exception:
         return ""
     parts = []
+    collected = 0
     for elem in root.iter():
         tag = elem.tag if isinstance(elem.tag, str) else ""
         if tag.endswith("}p") or tag.endswith("}h"):
             parts.append("\n")
+            collected += 1
         elif tag.endswith("}tab"):
             parts.append(" ")
+            collected += 1
         if elem.text:
             parts.append(elem.text)
+            collected += len(elem.text)
+        if collected >= _OFFICE_TEXT_COLLECT_CAP:
+            break
     text = "".join(parts)
-    text = re.sub(r"[ \t]+", " ", text)
-    text = re.sub(r"\n{3,}", "\n\n", text)
+    text = _OFFICE_WS_RE.sub(" ", text)
+    text = _OFFICE_NL_RE.sub("\n\n", text)
     return text.strip()[:_OFFICE_MAX_TEXT_CHARS]
 
 
@@ -196,7 +236,7 @@ _OFFICE_XML_CAP = 2 * 1024 * 1024     # content.xml / word/document.xml
 class DocsRendererMixin:
 
     # → REF DOC-DOC-5
-    def _pdf_page_pixbuf(self, page, target_w):
+    def _pdf_page_pixbuf(self, page, target_w, invert=None):
         pw, ph = page.get_size()
         # Render at double target width so live scaling stays sharp
         # while dragging; extreme pages get capped (space, memory).
@@ -207,6 +247,7 @@ class DocsRendererMixin:
         # → REF DOC-BUDGET-1
         if w * h > _PDF_PIXEL_BUDGET:
             f = (_PDF_PIXEL_BUDGET / float(w * h)) ** 0.5
+            scale *= f
             w, h = max(1, int(w * f)), max(1, int(h * f))
         surf = cairo.ImageSurface(cairo.FORMAT_ARGB32, w, h)
         cr = cairo.Context(surf)
@@ -216,15 +257,22 @@ class DocsRendererMixin:
         cr.paint()
         cr.scale(scale, scale)
         page.render(cr)
-        pb = Gdk.pixbuf_get_from_surface(surf, 0, 0, w, h)
-        # F92: dark-mode fallback (→ REF DOC-INVERT-1) - invert light
-        # pages when the mode asks; the smart skip leaves already
-        # dark pages untouched. The print never inverts (it renders
-        # via page.render_for_printing).
-        if (pb is not None and self._doc_invert_wanted()
-                and self._pixbuf_mean_luma(pb) >= 90.0):
-            pb = self._invert_pixbuf(pb)
-        return pb
+        # F92/P4: dark-mode fallback (→ REF DOC-INVERT-1) – probe mean
+        # luma directly on the zero-copy Cairo surface and invert
+        # in-place before the single pixbuf conversion (avoids a second
+        # Cairo surface, second pixbuf copy, and bilinear downsample).
+        if invert is None:
+            invert = self._doc_invert_wanted()
+        if invert and self._surface_mean_luma(surf) >= 90.0:
+            cr.identity_matrix()
+            cr.set_operator(cairo.Operator.DIFFERENCE)
+            cr.set_source_rgb(1.0, 1.0, 1.0)
+            cr.paint()
+            # B35: lift absolute black to dark gray (12 % white over).
+            cr.set_operator(cairo.Operator.OVER)
+            cr.set_source_rgba(1.0, 1.0, 1.0, 0.12)
+            cr.paint()
+        return Gdk.pixbuf_get_from_surface(surf, 0, 0, w, h)
 
     # → REF DOC-INVERT-1
     def _doc_invert_wanted(self):
@@ -283,14 +331,49 @@ class DocsRendererMixin:
             return pb
 
     # → REF DOC-INVERT-3
+    def _surface_mean_luma(self, surf):
+        # P4: zero-copy 16x16 strided luma probe on a Cairo ARGB32
+        # ImageSurface (BGRA in little-endian memory, ARGB in big-endian).
+        try:
+            surf.flush()
+            w = surf.get_width()
+            h = surf.get_height()
+            if w <= 0 or h <= 0:
+                return 255.0
+            stride = surf.get_stride()
+            buf = surf.get_data()
+            nx = min(w, 16)
+            ny = min(h, 16)
+            xs = [((i * 2 + 1) * w) // (2 * nx) * 4 for i in range(nx)]
+            total = 0.0
+            if _LITTLE_ENDIAN:
+                for j in range(ny):
+                    row = (((j * 2 + 1) * h) // (2 * ny)) * stride
+                    for xo in xs:
+                        o = row + xo
+                        total += (0.114 * buf[o] + 0.587 * buf[o + 1]
+                                  + 0.299 * buf[o + 2])
+            else:
+                for j in range(ny):
+                    row = (((j * 2 + 1) * h) // (2 * ny)) * stride
+                    for xo in xs:
+                        o = row + xo
+                        total += (0.299 * buf[o + 1] + 0.587 * buf[o + 2]
+                                  + 0.114 * buf[o + 3])
+            return total / float(nx * ny)
+        except Exception as e:
+            dbg("docs/_surface_mean_luma: suppressed: %s" % e)
+            return 255.0
+
+    # → REF DOC-INVERT-3
     def _pixbuf_mean_luma(self, pb):
-        # F92: mean luminance 0-255 of a downsampled copy - the
-        # cheap probe behind the smart skip (dark pages stay dark).
+        # F92/P4: mean luminance 0-255 of a small NEAREST probe (16x16)
+        # – cheap smart-skip check for embedded office thumbnails.
         try:
             small = pb
-            if pb.get_width() > 32 or pb.get_height() > 32:
-                small = pb.scale_simple(32, 32,
-                                        GdkPixbuf.InterpType.BILINEAR)
+            if pb.get_width() > 16 or pb.get_height() > 16:
+                small = pb.scale_simple(16, 16,
+                                        GdkPixbuf.InterpType.NEAREST)
             data = small.get_pixels()
             stride = small.get_rowstride()
             nch = small.get_n_channels()
@@ -334,14 +417,16 @@ class DocsRendererMixin:
             "cap %s)"
             % (n, count, ("%d pages" % cap) if cap else "off"))
         src_w = max(300, self._preview_width() * 2)
+        invert = self._doc_invert_wanted()
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
         self._pdf_src = []
         self._pdf_imgs = []
         self._pdf_scaled = []
         self._pdf_box = box
+        self._pdf_cur_page = 1
         # Page 1 immediately – only then is the panel usable.
         try:
-            pb = self._pdf_page_pixbuf(doc.get_page(0), src_w)
+            pb = self._pdf_page_pixbuf(doc.get_page(0), src_w, invert=invert)
             img = Gtk.Image()
             img.set_halign(Gtk.Align.CENTER)
             img.set_valign(Gtk.Align.START)
@@ -375,7 +460,7 @@ class DocsRendererMixin:
         # generation is passed along so each step knows its render pass.
         if count > 1:
             GLib.idle_add(self._pdf_idle_step, doc, path, src_w, count, 1,
-                          self._pdf_gen)
+                          self._pdf_gen, invert)
         if n > count:
             pack_hint(self._content, _("First %d of %d pages – view the "
                        "whole file via the open button.")
@@ -384,14 +469,14 @@ class DocsRendererMixin:
         self._content.show_all()
 
     # → REF DOC-DOC-8
-    def _pdf_idle_step(self, doc, path, src_w, count, i, gen):
+    def _pdf_idle_step(self, doc, path, src_w, count, i, gen, invert=None):
         try:
             # Abort if the panel is gone, a newer render pass ran
             # (generation bumped), or the PDF view was disposed.
             if (getattr(self, "_destroyed", False)
                     or gen != self._pdf_gen or self._pdf_box is None):
                 return False
-            pb = self._pdf_page_pixbuf(doc.get_page(i), src_w)
+            pb = self._pdf_page_pixbuf(doc.get_page(i), src_w, invert=invert)
             img = Gtk.Image()
             img.set_halign(Gtk.Align.CENTER)
             img.set_valign(Gtk.Align.START)
@@ -408,7 +493,8 @@ class DocsRendererMixin:
         i += 1
         if i >= count:
             return False
-        GLib.idle_add(self._pdf_idle_step, doc, path, src_w, count, i, gen)
+        GLib.idle_add(self._pdf_idle_step, doc, path, src_w, count, i, gen,
+                      invert)
         return False
 
     # → REF DOC-DOC-9
@@ -418,44 +504,46 @@ class DocsRendererMixin:
         imgs = self._pdf_imgs
         if not imgs or self._pdf_page_label is None:
             return False
-        value = adj.get_value()
-        page = 1
-        for i, img in enumerate(imgs):
-            alloc = img.get_allocation()
-            if alloc.y + alloc.height > value:
-                page = i + 1
-                break
-        self._pdf_page_label.set_text(
-            _("Page %d of %d") % (page, max(1, self._pdf_count)))
+        # P4: single early-exiting range query yields both the current
+        # page indicator and the visible slice for lazy scaling.
+        lo, hi = self._pdf_visible_range(adj)
+        page = lo + 1
+        if page != getattr(self, "_pdf_cur_page", 0):
+            self._pdf_cur_page = page
+            self._pdf_page_label.set_text(
+                _("Page %d of %d") % (page, max(1, self._pdf_count)))
         # K14: pages scrolled into view scale right away when the
         # background pass has not reached them yet.
         try:
             target = self._pdf_last_w or self._preview_width()
-            lo, hi = self._pdf_visible_range()
             hooked = 0
             for i in range(lo, hi + 1):
                 if (i < len(self._pdf_scaled)
                         and self._pdf_scaled[i] != target):
                     self._pdf_scale_one(i, target)
                     hooked += 1
-            dbg("docs/_on_pdf_scrolled: pos %d, page %d, scaled %d "
-                "page(s) -> %d px" % (value, page, hooked, target))
+            if hooked > 0 or debug_log_active():
+                dbg("docs/_on_pdf_scrolled: pos %d, page %d, scaled %d "
+                    "page(s) -> %d px" % (adj.get_value(), page, hooked, target))
         except Exception as e:
             dbg("docs/_on_pdf_scrolled: suppressed: %s" % e)
         return False
 
     # → REF DOC-DOC-10
     def _pdf_scale_one(self, idx, target):
-        # K14: index-based – the passes record each page's width,
-        # so scroll-triggered scaling skips finished pages.
+        # K14/P4: index-based – skip scale_simple when already at native
+        # source dimensions (no upscaling).
         src = self._pdf_src[idx]
         img = self._pdf_imgs[idx]
         sw, sh = src.get_width(), src.get_height()
         f = min(float(target) / sw, 1.0)   # never upscale
         w = max(1, int(sw * f))
         h = max(1, int(sh * f))
-        img.set_from_pixbuf(
-            src.scale_simple(w, h, GdkPixbuf.InterpType.BILINEAR))
+        if w == sw and h == sh:
+            img.set_from_pixbuf(src)
+        else:
+            img.set_from_pixbuf(
+                src.scale_simple(w, h, GdkPixbuf.InterpType.BILINEAR))
         # K16: scaling inside the resize pass paints stale – force it.
         img.queue_draw()
         self._pdf_scaled[idx] = target
@@ -488,30 +576,40 @@ class DocsRendererMixin:
                     continue
                 if i < sync_max or (wide and lo <= i <= hi):
                     self._pdf_scale_one(i, target)
-                else:
+                elif not wide or i > hi:
                     break
         except Exception as e:
             dbg("docs/_apply_pdf_scale: suppressed: %s" % e)
-        GLib.idle_add(self._pdf_relayout)
+        if not getattr(self, "_pdf_relayout_idle", 0):
+            self._pdf_relayout_idle = GLib.idle_add(self._pdf_relayout)
         if len(srcs) > 1:
             GLib.idle_add(self._pdf_scale_step, target, gen)
 
     # → REF DOC-DOC-20
-    def _pdf_visible_range(self):
-        # K14: page indices inside the scroll viewport.
+    def _pdf_visible_range(self, adj=None):
+        # K14/P4: page indices inside the scroll viewport with early exit
+        # once pages lie strictly below the viewport bottom.
         lo, hi = 0, 0
         try:
-            adj = self._pdf_scroll.get_vadjustment()
+            if adj is None:
+                adj = self._pdf_scroll.get_vadjustment()
             top = adj.get_value()
-            bottom = top + adj.get_page_size()
+            page_sz = adj.get_page_size()
+            bottom = top + page_sz
             first = None
             last = 0
             for i, img in enumerate(self._pdf_imgs):
                 a = img.get_allocation()
-                if a.y + a.height > top and a.y < bottom:
+                if a.y + a.height > top:
+                    if page_sz > 0 and a.y >= bottom:
+                        if first is not None:
+                            break
+                        continue
                     if first is None:
                         first = i
                     last = i
+                    if page_sz <= 0:
+                        break
             if first is not None:
                 lo, hi = first, last
         except Exception as e:
@@ -521,7 +619,8 @@ class DocsRendererMixin:
     def _pdf_relayout(self):
         # K18: the follow-up allocation pass never runs (queue_resize
         # is absorbed) – reallocate the viewport as a scroll does.
-        if getattr(self, "_destroyed", False):
+        self._pdf_relayout_idle = 0
+        if getattr(self, "_destroyed", False) or self._pdf_box is None:
             return False
         try:
             box = self._pdf_box
@@ -542,7 +641,7 @@ class DocsRendererMixin:
                 if win is not None:
                     win.invalidate_rect(None, True)
                     win.process_updates(True)
-                if box is not None and self._pdf_imgs:
+                if box is not None and self._pdf_imgs and debug_log_active():
                     dbg("docs/_pdf_relayout: box %d -> %d px, "
                         "h.upper %d -> %d px, page 1 alloc %d px"
                         % (old_box, box.get_allocated_width(),
@@ -563,25 +662,29 @@ class DocsRendererMixin:
         done = 0
         lo = hi = 0
         try:
-            # K14: visible pages jump the queue – the column fits
-            # right after a width jump (reset button); the rest
-            # follows in idle batches as before.
+            # K14/P4: scale visible viewport pages FIRST so deep-scrolled
+            # pages never wait behind earlier off-screen pages, then
+            # scale up to 4 remaining off-screen pages per idle tick.
+            n = len(self._pdf_src)
             lo, hi = self._pdf_visible_range()
+            for i in range(max(0, lo), min(hi + 1, n)):
+                if self._pdf_scaled[i] != target:
+                    self._pdf_scale_one(i, target)
+                    done += 1
             batch = 0
-            for i in range(len(self._pdf_src)):
+            for i in range(n):
                 if self._pdf_scaled[i] == target:
                     continue
-                visible = lo <= i <= hi
-                if not visible and batch >= 4:
+                if batch >= 4:
                     break
                 self._pdf_scale_one(i, target)
                 done += 1
-                if not visible:
-                    batch += 1
+                batch += 1
         except Exception as e:
             dbg("docs/_pdf_scale_step: suppressed: %s" % e)
-        dbg("docs/_pdf_scale_step: %d page(s) -> %d px (lo %d, hi %d)"
-            % (done, target, lo, hi))
+        if done > 0 or debug_log_active():
+            dbg("docs/_pdf_scale_step: %d page(s) -> %d px (lo %d, hi %d)"
+                % (done, target, lo, hi))
         for w in self._pdf_scaled:
             if w != target:
                 GLib.idle_add(self._pdf_scale_step, target, gen)
@@ -619,7 +722,7 @@ class DocsRendererMixin:
             self._office_nozip_hint(converting)
             return
         try:
-            thumb, text = self._office_package_data(path)
+            thumb, text = self._office_package_data(path, want_text=False)
         except Exception as e:
             # K2 (2026-10-30): only the hint line looks empty – the
             # file icon gives the error message a visual anchor.
@@ -646,8 +749,15 @@ class DocsRendererMixin:
                     shown = True
             except Exception as e:
                 dbg("docs/_render_office_thumb: suppressed: %s" % e)
+        # P4: only parse content.xml / word/document.xml if no thumbnail
+        # was embedded or decoding the embedded thumbnail failed.
+        if not shown and text is None:
+            try:
+                _t, text = self._office_package_data(path, want_text=True)
+            except Exception:
+                text = ""
         # Text only as a fallback preview if no thumbnail was embedded.
-        if not shown and text.strip():
+        if not shown and text and text.strip():
             # 0.9.1: via the shared TextView helper (previously
             # built identically inline).
             self._text_view(text, font="Monospace 9")
@@ -675,7 +785,7 @@ class DocsRendererMixin:
                        "preview converts in sharp quality."))
 
     # → REF DOC-DOC-15
-    def _office_package_data(self, path):
+    def _office_package_data(self, path, want_text=True):
         with zipfile.ZipFile(path) as zf:
             names = set(zf.namelist())
             thumb = None
@@ -689,6 +799,8 @@ class DocsRendererMixin:
                     except Exception:
                         thumb = None
                     break
+            if thumb is not None and not want_text:
+                return thumb, None
             return thumb, _extract_office_text(zf, names)
 
     # --- Office: sharp preview via LibreOffice ------------------------------
@@ -791,10 +903,14 @@ class DocsRendererMixin:
     def _office_cached_pdf(self, path):
         try:
             cache_pdf = office_cache_path(path)
-            if (os.path.exists(cache_pdf)
-                    and os.path.getmtime(cache_pdf)
-                    >= os.path.getmtime(path)):
+            st_cache = os.stat(cache_pdf)
+            if not stat.S_ISREG(st_cache.st_mode) or st_cache.st_size <= 0:
+                return None
+            st_src = os.stat(path)
+            if st_cache.st_mtime >= st_src.st_mtime:
                 return cache_pdf
+        except FileNotFoundError:
+            return None
         except Exception as e:
             dbg("docs/_office_cached_pdf: suppressed: %s" % e)
         return None
@@ -835,10 +951,8 @@ class DocsRendererMixin:
             if not timed_out and os.path.exists(out_pdf):
                 cache_ok = False
                 try:
-                    # shutil.move instead of os.replace: /tmp often
-                    # sits on its own device (tmpfs) – rename(2)
-                    # would fail with EXDEV, move copies instead.
-                    shutil.move(out_pdf, office_cache_path(path))
+                    # P4: atomic cross-device publication into cache dir.
+                    _office_cache_store(out_pdf, office_cache_path(path))
                     # F70: bound the cache right where it grows.
                     office_cache_evict()
                     cache_ok = True
@@ -937,7 +1051,7 @@ class DocsRendererMixin:
             try:
                 # Same cache as the preview – the sharp page view and
                 # the print share one conversion per file version.
-                shutil.move(out_pdf, office_cache_path(path))
+                _office_cache_store(out_pdf, office_cache_path(path))
                 office_cache_evict()
             except Exception as exc:
                 dbg("Print cache write failed: %s" % exc)
@@ -1020,7 +1134,7 @@ class DocsRendererMixin:
         page.render_for_printing(cr)
 
 
-PREVIEWER_VERSION = "1.24.22"
+PREVIEWER_VERSION = "1.24.23"
 dbg("previewer_render_docs %s loaded (F31: PDF/office renderer; "
     "page caps and LibreOffice cache stay)"
     % PREVIEWER_VERSION)

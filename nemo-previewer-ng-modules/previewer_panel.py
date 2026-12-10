@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """
 nemo-previewer-ng
-previewer_panel.py – Version 1.24.22
+previewer_panel.py – Version 1.24.23
 
 Panel core: file-type dispatch, preview widgets and configuration;
 inherits the toolbar and renderer mixins and paints the panel
@@ -437,6 +437,8 @@ class PreviewPanel(PreviewToolbarMixin, MediaRendererMixin, DocsRendererMixin,
         # F14: page indicator of the PDF preview + total page count
         self._pdf_page_label = None
         self._pdf_count = 0
+        self._pdf_cur_page = 0
+        self._pdf_relayout_idle = 0
         # F68/F11: live waterfall items (set to a LIST by
         # _render_font) – re-rendered asynchronously on resize.
         self._font_wf = None
@@ -980,6 +982,13 @@ class PreviewPanel(PreviewToolbarMixin, MediaRendererMixin, DocsRendererMixin,
         self._pdf_last_w = 0
         self._pdf_page_label = None
         self._pdf_count = 0
+        self._pdf_cur_page = 0
+        if getattr(self, "_pdf_relayout_idle", 0):
+            try:
+                GLib.source_remove(self._pdf_relayout_idle)
+            except Exception as e:
+                dbg("panel/_clear_content: pdf relayout suppressed: %s" % e)
+            self._pdf_relayout_idle = 0
         self._pdf_gen += 1
         # K12: incremental resize passes abort as well.
         self._pdf_scale_gen += 1
@@ -1844,6 +1853,13 @@ class PreviewPanel(PreviewToolbarMixin, MediaRendererMixin, DocsRendererMixin,
         self._pdf_scaled = None
         self._pdf_box = None
         self._pdf_scroll = None
+        self._pdf_cur_page = 0
+        if getattr(self, "_pdf_relayout_idle", 0):
+            try:
+                GLib.source_remove(self._pdf_relayout_idle)
+            except Exception as e:
+                dbg("panel/_on_panel_destroy: pdf relayout suppressed: %s" % e)
+            self._pdf_relayout_idle = 0
         self._tags_gen = getattr(self, "_tags_gen", 0) + 1
         self._tags_store = None
         self._md_print_view = None
@@ -2692,7 +2708,7 @@ class PreviewPanel(PreviewToolbarMixin, MediaRendererMixin, DocsRendererMixin,
             dbg("panel/_update_rec_dot: suppressed: %s" % e)
 
 
-PREVIEWER_VERSION = "1.24.22"
+PREVIEWER_VERSION = "1.24.23"
 dbg("previewer_panel %s loaded (F28/F29/F31 core: dispatch, helpers, "
     "config; renderers and toolbar as mixins)"
     % PREVIEWER_VERSION)
