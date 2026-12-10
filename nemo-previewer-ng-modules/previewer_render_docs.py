@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """
 nemo-previewer-ng
-previewer_render_docs.py – Version 1.25.0
+previewer_render_docs.py – Version 1.26.0
 
 Document renderers: PDF as scrollable pages, office documents
 via LibreOffice background conversion with caching.
@@ -41,6 +41,8 @@ from previewer_util import (
     _zf_read_capped, _pixbuf_from_bytes,
     _xml_dtd_rejected,
     pack_hint,
+    pick_icon,
+    build_text_view,
 )
 
 # --- Optional modules (missing ones just reduce the previews) ---
@@ -225,8 +227,23 @@ MAX_PDF_PAGES = 20
 # 0.9.2 (audit "buffer overflow/OOM"): caps against decompression
 # and decoding bombs – crafted files must never blow up Nemo.
 _PDF_PIXEL_BUDGET = 4096 * 4096      # area per PDF page (else ~1.6 GB)
+_PDF_PAGE_TEXT_CAP = 200_000         # 1.26.0: max chars extracted per page
+_PDF_BOX_SPACING = 10                # vertical spacing between PDF pages
 _OFFICE_THUMB_CAP = 16 * 1024 * 1024  # embedded office thumbnail
 _OFFICE_XML_CAP = 2 * 1024 * 1024     # content.xml / word/document.xml
+
+
+def _pdf_clamp_page(page_num, count):
+    return max(1, min(max(1, int(count)), int(page_num)))
+
+
+def _pdf_clean_text(text):
+    if not text:
+        return ""
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
+    if len(text) > _PDF_PAGE_TEXT_CAP:
+        text = text[:_PDF_PAGE_TEXT_CAP]
+    return text.strip()
 
 
 # ========================= Renderer: documents ==============================
@@ -409,7 +426,11 @@ class DocsRendererMixin:
             return
         cap = self._pdf_page_cap()
         count = n if cap == 0 else min(n, cap)
+        self._pdf_doc = doc
         self._pdf_count = count
+        self._pdf_text_mode = False
+        self._pdf_pending_jump = None
+        self._pdf_jumping = False
         # F12 part 3: the current preview is a document page view –
         # cap changes from the settings apply live (marker _last_docview).
         self._last_docview = True
@@ -418,7 +439,8 @@ class DocsRendererMixin:
             % (n, count, ("%d pages" % cap) if cap else "off"))
         src_w = max(300, self._preview_width() * 2)
         invert = self._doc_invert_wanted()
-        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL,
+                      spacing=_PDF_BOX_SPACING)
         self._pdf_src = []
         self._pdf_imgs = []
         self._pdf_scaled = []
@@ -439,12 +461,78 @@ class DocsRendererMixin:
         if not self._pdf_src:
             pack_hint(self._content, _("The PDF could not be rendered."))
             self._pdf_box = None
+            self._pdf_doc = None
             return
-        # F14: page indicator above the scrollable area – ALWAYS, even
-        # one-page documents show "Page 1 of 1"; counts while scrolling.
+        # F14 / 1.26.0: compact PDF header bar – clickable page indicator
+        # (opens direct page jump popover), prev/next page buttons, 1-click
+        # page text copy, and optional PDF text selection mode.
+        hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=2)
+        self._pdf_prev_btn = None
+        self._pdf_next_btn = None
+        if count > 1:
+            btn_prev = self._make_pdf_hdr_btn(
+                ("go-previous-symbolic", "go-previous"), "go-previous",
+                _("Previous page"),
+                lambda *a: self._pdf_jump_to((self._pdf_cur_page or 1) - 1))
+            self._pdf_prev_btn = btn_prev
+            hdr.pack_start(btn_prev, False, False, 0)
+
         self._pdf_page_label = Gtk.Label(label=_("Page 1 of %d") % count)
         self._pdf_page_label.get_style_context().add_class("dim-label")
-        self._content.pack_start(self._pdf_page_label, False, False, 0)
+        btn_page = Gtk.Button()
+        btn_page.add(self._pdf_page_label)
+        btn_page.set_relief(Gtk.ReliefStyle.NONE)
+        try:
+            btn_page.set_can_focus(False)
+        except Exception:
+            pass
+        if count > 1:
+            btn_page.set_tooltip_text(_("Click to jump to a page"))
+            btn_page.connect("clicked", self._on_pdf_page_jump_clicked)
+        else:
+            btn_page.set_sensitive(False)
+        self._pdf_page_btn = btn_page
+        hdr.pack_start(btn_page, False, False, 0)
+
+        if count > 1:
+            btn_next = self._make_pdf_hdr_btn(
+                ("go-next-symbolic", "go-next"), "go-next",
+                _("Next page"),
+                lambda *a: self._pdf_jump_to((self._pdf_cur_page or 1) + 1))
+            self._pdf_next_btn = btn_next
+            hdr.pack_start(btn_next, False, False, 0)
+
+        btn_copy = self._make_pdf_hdr_btn(
+            ("edit-copy-symbolic", "edit-copy"), "edit-copy",
+            _("Copy text of current page"), self._on_pdf_copy_clicked)
+        self._pdf_copy_btn = btn_copy
+        hdr.pack_end(btn_copy, False, False, 0)
+
+        btn_text = Gtk.ToggleButton()
+        btn_text.set_image(Gtk.Image.new_from_icon_name(
+            pick_icon(("insert-text-symbolic", "text-x-generic-symbolic",
+                       "edit-select-all-symbolic"), "text-x-generic"),
+            Gtk.IconSize.MENU))
+        btn_text.set_relief(Gtk.ReliefStyle.NONE)
+        try:
+            btn_text.set_can_focus(False)
+        except Exception:
+            pass
+        btn_text.set_tooltip_text(_("Select and copy PDF text"))
+        btn_text.connect("toggled", self._on_pdf_text_toggled)
+        self._pdf_text_btn = btn_text
+        hdr.pack_end(btn_text, False, False, 0)
+
+        lbl_status = Gtk.Label(label="")
+        lbl_status.get_style_context().add_class("dim-label")
+        lbl_status.set_no_show_all(True)
+        lbl_status.hide()
+        self._pdf_status_lbl = lbl_status
+        hdr.pack_end(lbl_status, False, False, 4)
+
+        self._content.pack_start(hdr, False, False, 0)
+        self._pdf_update_nav()
+
         scroll = Gtk.ScrolledWindow()
         scroll.set_policy(Gtk.PolicyType.AUTOMATIC, Gtk.PolicyType.AUTOMATIC)
         scroll.add(box)
@@ -468,38 +556,366 @@ class DocsRendererMixin:
         # → REF DOC-F14-1
         self._content.show_all()
 
+    def _make_pdf_hdr_btn(self, icon_names, fallback, tooltip, callback):
+        btn = Gtk.Button()
+        btn.set_image(Gtk.Image.new_from_icon_name(
+            pick_icon(icon_names, fallback), Gtk.IconSize.MENU))
+        btn.set_relief(Gtk.ReliefStyle.NONE)
+        try:
+            btn.set_can_focus(False)
+        except Exception:
+            pass
+        btn.set_tooltip_text(tooltip)
+        btn.connect("clicked", callback)
+        return btn
+
+    def _pdf_update_nav(self):
+        count = max(1, getattr(self, "_pdf_count", 1) or 1)
+        cur = _pdf_clamp_page(getattr(self, "_pdf_cur_page", 1) or 1, count)
+        if self._pdf_page_label is not None:
+            try:
+                self._pdf_page_label.set_text(
+                    _("Page %d of %d") % (cur, count))
+            except Exception as e:
+                dbg("docs/_pdf_update_nav: label suppressed: %s" % e)
+        if getattr(self, "_pdf_prev_btn", None) is not None:
+            try:
+                self._pdf_prev_btn.set_sensitive(cur > 1)
+            except Exception:
+                pass
+        if getattr(self, "_pdf_next_btn", None) is not None:
+            try:
+                self._pdf_next_btn.set_sensitive(cur < count)
+            except Exception:
+                pass
+
+    def _on_pdf_page_jump_clicked(self, btn):
+        if getattr(self, "_destroyed", False):
+            return
+        count = max(1, getattr(self, "_pdf_count", 1) or 1)
+        if count <= 1:
+            return
+        if getattr(self, "_pdf_jump_popover", None) is not None:
+            try:
+                self._pdf_jump_popover.popdown()
+            except Exception:
+                pass
+            self._pdf_jump_popover = None
+        try:
+            pop = Gtk.Popover()
+            pop.set_relative_to(btn)
+            row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+            row.set_border_width(8)
+            lbl = Gtk.Label(label=_("Go to page:"))
+            spin = Gtk.SpinButton.new_with_range(1, count, 1)
+            spin.set_numeric(True)
+            spin.set_digits(0)
+            spin.set_value(_pdf_clamp_page(
+                getattr(self, "_pdf_cur_page", 1) or 1, count))
+            btn_go = Gtk.Button()
+            btn_go.set_image(Gtk.Image.new_from_icon_name(
+                pick_icon(("go-jump-symbolic", "go-next-symbolic"),
+                          "go-jump"),
+                Gtk.IconSize.MENU))
+            btn_go.set_tooltip_text(_("Jump to page"))
+
+            def _do_jump(*_a):
+                try:
+                    spin.update()
+                except Exception:
+                    pass
+                try:
+                    target = spin.get_value_as_int()
+                except Exception:
+                    target = int(spin.get_value())
+                try:
+                    pop.popdown()
+                except Exception:
+                    pass
+                self._pdf_jump_to(target)
+
+            spin.connect("activate", _do_jump)
+            btn_go.connect("clicked", _do_jump)
+            row.pack_start(lbl, False, False, 0)
+            row.pack_start(spin, False, False, 0)
+            row.pack_start(btn_go, False, False, 0)
+            pop.add(row)
+            self._pdf_jump_popover = pop
+            pop.show_all()
+            if hasattr(pop, "popup"):
+                pop.popup()
+            spin.grab_focus()
+            try:
+                spin.select_region(0, -1)
+            except Exception:
+                pass
+        except Exception as e:
+            dbg("docs/_on_pdf_page_jump_clicked: suppressed: %s" % e)
+
+    def _pdf_page_y_offset(self, idx):
+        if idx <= 0 or not self._pdf_imgs:
+            return 0.0
+        try:
+            a = self._pdf_imgs[idx].get_allocation()
+            if a is not None and a.y > 0:
+                return float(a.y)
+        except Exception:
+            pass
+        # Fallback before GTK layout finishes: sum scaled page heights.
+        y = 0.0
+        target = self._pdf_last_w or self._preview_width()
+        srcs = self._pdf_src or []
+        for i in range(min(idx, len(srcs))):
+            src = srcs[i]
+            sw, sh = src.get_width(), src.get_height()
+            if sw > 0 and sh > 0:
+                f = min(float(target) / sw, 1.0)
+                y += max(1, int(sh * f)) + _PDF_BOX_SPACING
+        return y
+
+    def _pdf_scroll_to_index(self, idx):
+        if (getattr(self, "_destroyed", False)
+                or not self._pdf_imgs or self._pdf_scroll is None):
+            return
+        idx = max(0, min(len(self._pdf_imgs) - 1, int(idx)))
+        try:
+            target = self._pdf_last_w or self._preview_width()
+            if (idx < len(self._pdf_scaled)
+                    and self._pdf_scaled[idx] != target):
+                self._pdf_scale_one(idx, target)
+            vadj = self._pdf_scroll.get_vadjustment()
+            if vadj is not None:
+                y = self._pdf_page_y_offset(idx)
+                upper = vadj.get_upper()
+                page_sz = vadj.get_page_size()
+                if upper > page_sz:
+                    y = max(0.0, min(upper - page_sz, y))
+                self._pdf_jumping = True
+                try:
+                    vadj.set_value(y)
+                finally:
+                    self._pdf_jumping = False
+        except Exception as e:
+            dbg("docs/_pdf_scroll_to_index: suppressed: %s" % e)
+        self._pdf_cur_page = idx + 1
+        self._pdf_update_nav()
+
+    def _pdf_scroll_to_index_idle(self, idx, gen):
+        if (getattr(self, "_destroyed", False)
+                or gen != self._pdf_gen
+                or getattr(self, "_pdf_text_mode", False)
+                or not self._pdf_imgs or idx >= len(self._pdf_imgs)):
+            return False
+        self._pdf_scroll_to_index(idx)
+        return False
+
+    def _pdf_jump_to(self, page_num):
+        if getattr(self, "_destroyed", False) or not self._pdf_count:
+            return
+        page = _pdf_clamp_page(page_num, self._pdf_count)
+        idx = page - 1
+        self._pdf_cur_page = page
+        self._pdf_update_nav()
+        if getattr(self, "_pdf_text_mode", False):
+            self._pdf_pending_jump = idx
+            self._pdf_refresh_text_view()
+            return
+        if self._pdf_imgs and idx < len(self._pdf_imgs):
+            self._pdf_pending_jump = None
+            self._pdf_scroll_to_index(idx)
+            try:
+                GLib.idle_add(self._pdf_scroll_to_index_idle,
+                              idx, self._pdf_gen)
+            except Exception:
+                pass
+        else:
+            # Page is still being rendered by _pdf_idle_step – remember target.
+            self._pdf_pending_jump = idx
+
+    def _pdf_extract_page_text(self, idx):
+        doc = getattr(self, "_pdf_doc", None)
+        if doc is None or idx < 0:
+            return ""
+        try:
+            if idx >= doc.get_n_pages():
+                return ""
+            page = doc.get_page(idx)
+            if page is None:
+                return ""
+            return _pdf_clean_text(page.get_text())
+        except Exception as e:
+            dbg("docs/_pdf_extract_page_text: suppressed: %s" % e)
+            return ""
+
+    def _pdf_refresh_text_view(self):
+        view = getattr(self, "_pdf_text_view", None)
+        if view is None or getattr(self, "_destroyed", False):
+            return
+        page = _pdf_clamp_page(
+            getattr(self, "_pdf_cur_page", 1) or 1,
+            max(1, getattr(self, "_pdf_count", 1) or 1))
+        text = self._pdf_extract_page_text(page - 1)
+        if not text:
+            text = _("No selectable text on page %d.") % page
+        try:
+            buf = view.get_buffer()
+            buf.set_text(text)
+            scroll = getattr(self, "_pdf_text_scroll", None)
+            if scroll is not None:
+                vadj = scroll.get_vadjustment()
+                if vadj is not None:
+                    vadj.set_value(0)
+        except Exception as e:
+            dbg("docs/_pdf_refresh_text_view: suppressed: %s" % e)
+
+    def _on_pdf_text_toggled(self, btn):
+        if getattr(self, "_destroyed", False) or self._pdf_scroll is None:
+            return
+        active = bool(btn.get_active())
+        self._pdf_text_mode = active
+        if active:
+            if self._pdf_text_scroll is None:
+                view = Gtk.TextView()
+                spacing = getattr(self, "_conf_text_line_spacing", 0)
+                tscroll = build_text_view(view, "", "9", None, spacing)
+                tscroll.set_no_show_all(True)
+                self._pdf_text_view = view
+                self._pdf_text_scroll = tscroll
+                self._content.pack_start(tscroll, True, True, 0)
+                try:
+                    children = self._content.get_children()
+                    if self._pdf_scroll in children:
+                        pos = children.index(self._pdf_scroll) + 1
+                        self._content.reorder_child(tscroll, pos)
+                except Exception:
+                    pass
+            self._pdf_scroll.hide()
+            self._pdf_refresh_text_view()
+            self._pdf_text_scroll.set_no_show_all(False)
+            self._pdf_text_scroll.show_all()
+            self._pdf_text_scroll.set_no_show_all(True)
+        else:
+            if self._pdf_text_scroll is not None:
+                self._pdf_text_scroll.hide()
+            self._pdf_scroll.show()
+            cur = getattr(self, "_pdf_cur_page", 1) or 1
+            self._pdf_jump_to(cur)
+
+    def _pdf_flash_status(self, msg):
+        lbl = getattr(self, "_pdf_status_lbl", None)
+        if lbl is None or getattr(self, "_destroyed", False):
+            return
+        if getattr(self, "_pdf_status_timer", 0):
+            try:
+                GLib.source_remove(self._pdf_status_timer)
+            except Exception:
+                pass
+            self._pdf_status_timer = 0
+        try:
+            lbl.set_text(msg)
+            lbl.show()
+        except Exception:
+            return
+        gen = self._pdf_gen
+
+        def _hide():
+            self._pdf_status_timer = 0
+            if (not getattr(self, "_destroyed", False)
+                    and gen == self._pdf_gen
+                    and getattr(self, "_pdf_status_lbl", None) is lbl):
+                try:
+                    lbl.hide()
+                except Exception:
+                    pass
+            return False
+
+        try:
+            self._pdf_status_timer = GLib.timeout_add(1800, _hide)
+        except Exception:
+            self._pdf_status_timer = 0
+
+    def _on_pdf_copy_clicked(self, btn):
+        if getattr(self, "_destroyed", False):
+            return
+        text = ""
+        # In text selection mode, honor an explicit user selection first.
+        if (getattr(self, "_pdf_text_mode", False)
+                and getattr(self, "_pdf_text_view", None) is not None):
+            try:
+                buf = self._pdf_text_view.get_buffer()
+                if buf.get_has_selection():
+                    bounds = buf.get_selection_bounds()
+                    if bounds:
+                        text = buf.get_text(bounds[0], bounds[1], False)
+            except Exception:
+                text = ""
+        if not text:
+            idx = max(0, (getattr(self, "_pdf_cur_page", 1) or 1) - 1)
+            text = self._pdf_extract_page_text(idx)
+        if not text.strip():
+            self._pdf_flash_status(_("No text"))
+            return
+        try:
+            cb = Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD)
+            cb.set_text(text, -1)
+            try:
+                cb.store()
+            except Exception:
+                pass
+            self._pdf_flash_status(_("Copied"))
+        except Exception as e:
+            dbg("docs/_on_pdf_copy_clicked: suppressed: %s" % e)
+
     # → REF DOC-DOC-8
     def _pdf_idle_step(self, doc, path, src_w, count, i, gen, invert=None):
-        try:
-            # Abort if the panel is gone, a newer render pass ran
-            # (generation bumped), or the PDF view was disposed.
-            if (getattr(self, "_destroyed", False)
-                    or gen != self._pdf_gen or self._pdf_box is None):
+        # 1.26.0: accelerate slightly (up to 3 pages/tick) while catching up
+        # to a direct page jump request, without starving the GTK main loop.
+        pend = getattr(self, "_pdf_pending_jump", None)
+        burst = 3 if (pend is not None and i <= pend) else 1
+        for _ in range(burst):
+            try:
+                # Abort if the panel is gone, a newer render pass ran
+                # (generation bumped), or the PDF view was disposed.
+                if (getattr(self, "_destroyed", False)
+                        or gen != self._pdf_gen or self._pdf_box is None):
+                    return False
+                pb = self._pdf_page_pixbuf(doc.get_page(i), src_w,
+                                           invert=invert)
+                img = Gtk.Image()
+                img.set_halign(Gtk.Align.CENTER)
+                img.set_valign(Gtk.Align.START)
+                self._pdf_box.pack_start(img, False, False, 0)
+                img.show()
+                self._pdf_src.append(pb)
+                self._pdf_imgs.append(img)
+                self._pdf_scaled.append(0)
+                # Scale only the new page – _apply_pdf_scale returns early
+                # via its width threshold if the panel width did not change.
+                self._pdf_scale_one(i, self._preview_width())
+                if (self._pdf_pending_jump is not None
+                        and i == self._pdf_pending_jump
+                        and not getattr(self, "_pdf_text_mode", False)):
+                    target_idx = self._pdf_pending_jump
+                    self._pdf_pending_jump = None
+                    self._pdf_scroll_to_index(target_idx)
+                    try:
+                        GLib.idle_add(self._pdf_scroll_to_index_idle,
+                                      target_idx, gen)
+                    except Exception:
+                        pass
+            except Exception as exc:
+                dbg("PDF page %d not renderable: %s" % (i + 1, exc))
+            i += 1
+            if i >= count:
                 return False
-            pb = self._pdf_page_pixbuf(doc.get_page(i), src_w, invert=invert)
-            img = Gtk.Image()
-            img.set_halign(Gtk.Align.CENTER)
-            img.set_valign(Gtk.Align.START)
-            self._pdf_box.pack_start(img, False, False, 0)
-            img.show()
-            self._pdf_src.append(pb)
-            self._pdf_imgs.append(img)
-            self._pdf_scaled.append(0)
-            # Scale only the new page – _apply_pdf_scale returns early
-            # via its width threshold if the panel width did not change.
-            self._pdf_scale_one(i, self._preview_width())
-        except Exception as exc:
-            dbg("PDF page %d not renderable: %s" % (i + 1, exc))
-        i += 1
-        if i >= count:
-            return False
         GLib.idle_add(self._pdf_idle_step, doc, path, src_w, count, i, gen,
                       invert)
         return False
 
     # → REF DOC-DOC-9
     def _on_pdf_scrolled(self, adj):
-        if getattr(self, "_destroyed", False):
+        if (getattr(self, "_destroyed", False)
+                or getattr(self, "_pdf_jumping", False)):
             return False
         imgs = self._pdf_imgs
         if not imgs or self._pdf_page_label is None:
@@ -510,8 +926,7 @@ class DocsRendererMixin:
         page = lo + 1
         if page != getattr(self, "_pdf_cur_page", 0):
             self._pdf_cur_page = page
-            self._pdf_page_label.set_text(
-                _("Page %d of %d") % (page, max(1, self._pdf_count)))
+            self._pdf_update_nav()
         # K14: pages scrolled into view scale right away when the
         # background pass has not reached them yet.
         try:
@@ -1134,7 +1549,7 @@ class DocsRendererMixin:
         page.render_for_printing(cr)
 
 
-PREVIEWER_VERSION = "1.25.0"
+PREVIEWER_VERSION = "1.26.0"
 dbg("previewer_render_docs %s loaded (F31: PDF/office renderer; "
     "page caps and LibreOffice cache stay)"
     % PREVIEWER_VERSION)

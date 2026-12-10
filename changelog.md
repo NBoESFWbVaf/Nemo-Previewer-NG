@@ -9,6 +9,15 @@ All notable changes to the Nemo Previewer are documented in this file. Format: [
 - Repo cleanup (user decision): the flat module copies in the repository root are gone – the seven `previewer_*.py` modules, `REFERENCE.md` and `po/de.po` live only in the subfolder `nemo-previewer-modules/`, as in the 1.0.0 release tree. The root keeps the entry point `previewer.py`, the docs and the pot file. The INSTALL copy steps now source the modules and the translation catalog from the subfolder (they had referenced root paths that the 1.0.0 tree no longer had). No code change, no version bump – the deployment layout is untouched.
 - Repo cleanup (user decision, follow-up): the two unused duplicate copies `previewer_render_select.py` and `previewer_render_util.py` in `nemo-previewer-modules/` are gone. They were byte-identical leftovers of the module-split era, imported by nothing (the code imports `previewer_select` and `previewer_util`); both were verified byte-identical to the current 1.19.3 modules immediately before deletion, so nothing newer was lost. The real modules are untouched. No code change, no version bump – the deployment layout is untouched.
 
+## \[1.26.0\] – 2026-12-09
+
+### Added
+
+- PDF direct page jump & text selection/copy (`previewer_render_docs.py`, `previewer_panel.py`):
+  - Upgraded the PDF page indicator into a compact navigation bar: clicking the page indicator (e.g. `Page 3 of 42`) opens a `Gtk.Popover` spin-input to jump directly to any page (Enter to jump, Escape to close), accompanied by compact previous/next page buttons. Jumping to a page that is still rendering accelerates the idle feed and scrolls cleanly into place once ready.
+  - Added 1-click **Copy text of current page** (`edit-copy-symbolic`) with brief inline status feedback (`Copied` / `No text`) and a toggleable **Select and copy PDF text** mode (`Gtk.TextView` populated via Poppler `page.get_text()`, capped at 200,000 chars per page) supporting native mouse selection, Ctrl+C, right-click Copy, and seamless page switching. Also applies automatically to LibreOffice-converted office previews.
+  - Added German translations for all new PDF navigation and text-copy controls (`nemo-previewer-ng.pot`, `nemo-previewer-ng-modules/po/de.po`).
+
 ## \[1.25.0\] – 2026-12-09
 
 ### Added

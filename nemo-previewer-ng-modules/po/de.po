@@ -4,7 +4,7 @@
 #
 msgid ""
 msgstr ""
-"Project-Id-Version: nemo-previewer-ng 1.25.0\n"
+"Project-Id-Version: nemo-previewer-ng 1.26.0\n"
 "Report-Msgid-Bugs-To: \n"
 "POT-Creation-Date: 2026-11-07 12:00+0000\n"
 "PO-Revision-Date: 2026-11-07 12:00+0000\n"
@@ -849,3 +849,33 @@ msgstr "Vergrößern"
 
 msgid "Zoom out"
 msgstr "Verkleinern"
+
+msgid "Click to jump to a page"
+msgstr "Klicken, um direkt zu einer Seite zu springen"
+
+msgid "Copied"
+msgstr "Kopiert"
+
+msgid "Copy text of current page"
+msgstr "Text der aktuellen Seite kopieren"
+
+msgid "Go to page:"
+msgstr "Gehe zu Seite:"
+
+msgid "Jump to page"
+msgstr "Zur Seite springen"
+
+msgid "Next page"
+msgstr "Nächste Seite"
+
+msgid "No selectable text on page %d."
+msgstr "Kein markierbarer Text auf Seite %d."
+
+msgid "No text"
+msgstr "Kein Text"
+
+msgid "Previous page"
+msgstr "Vorherige Seite"
+
+msgid "Select and copy PDF text"
+msgstr "PDF-Text markieren und kopieren"

@@ -6,7 +6,7 @@
 #, fuzzy
 msgid ""
 msgstr ""
-"Project-Id-Version: nemo-previewer-ng 1.25.0\n"
+"Project-Id-Version: nemo-previewer-ng 1.26.0\n"
 "Report-Msgid-Bugs-To: \n"
 "POT-Creation-Date: 2026-11-07 12:00+0000\n"
 "PO-Revision-Date: YEAR-MO-DA HO:MI+ZONE\n"
@@ -779,4 +779,34 @@ msgid "Zoom in"
 msgstr ""
 
 msgid "Zoom out"
+msgstr ""
+
+msgid "Click to jump to a page"
+msgstr ""
+
+msgid "Copied"
+msgstr ""
+
+msgid "Copy text of current page"
+msgstr ""
+
+msgid "Go to page:"
+msgstr ""
+
+msgid "Jump to page"
+msgstr ""
+
+msgid "Next page"
+msgstr ""
+
+msgid "No selectable text on page %d."
+msgstr ""
+
+msgid "No text"
+msgstr ""
+
+msgid "Previous page"
+msgstr ""
+
+msgid "Select and copy PDF text"
 msgstr ""
