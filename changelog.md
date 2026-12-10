@@ -9,6 +9,16 @@ All notable changes to the Nemo Previewer are documented in this file. Format: [
 - Repo cleanup (user decision): the flat module copies in the repository root are gone – the seven `previewer_*.py` modules, `REFERENCE.md` and `po/de.po` live only in the subfolder `nemo-previewer-modules/`, as in the 1.0.0 release tree. The root keeps the entry point `previewer.py`, the docs and the pot file. The INSTALL copy steps now source the modules and the translation catalog from the subfolder (they had referenced root paths that the 1.0.0 tree no longer had). No code change, no version bump – the deployment layout is untouched.
 - Repo cleanup (user decision, follow-up): the two unused duplicate copies `previewer_render_select.py` and `previewer_render_util.py` in `nemo-previewer-modules/` are gone. They were byte-identical leftovers of the module-split era, imported by nothing (the code imports `previewer_select` and `previewer_util`); both were verified byte-identical to the current 1.19.3 modules immediately before deletion, so nothing newer was lost. The real modules are untouched. No code change, no version bump – the deployment layout is untouched.
 
+## \[1.25.0\] – 2026-12-09
+
+### Added
+
+- Image zoom, 1:1 loupe mode & lossless rotate/flip quick actions (`previewer_render_media.py`, `previewer_panel.py`):
+  - Compact action bar directly below raster and SVG image previews with zoom controls (`−`, live zoom percentage readout, `+`, **Fit to panel**, **Original size (100%)**) and lossless in-memory quick actions (**Rotate 90° left**, **Rotate 90° right**, **Flip horizontally** — never modifies files on disk).
+  - Mouse-wheel zooming (discrete wheel notches and smooth touchpad deltas) anchored to the cursor position, left-button click-and-drag panning with grab/grabbing cursor when zoomed, and double-click toggle between **Fit** and **100 %**.
+  - Lazy full-resolution decode (up to `4096×4096` px, preserving EXIF orientation and any active rotation/flip transforms) when zooming past the fast preview decode size, plus vector-sharp Cairo re-rendering for zoomed SVGs.
+  - Added German translations for all new image toolbar controls (`nemo-previewer-ng.pot`, `nemo-previewer-ng-modules/po/de.po`).
+
 ## \[1.24.25\] – 2026-12-09
 
 ### Removed

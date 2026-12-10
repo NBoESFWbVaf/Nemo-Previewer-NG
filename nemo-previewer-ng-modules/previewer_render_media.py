@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """
 nemo-previewer-ng
-previewer_render_media.py – Version 1.24.25
+previewer_render_media.py – Version 1.25.0
 
 Media renderers: images and SVG (EXIF-aware), audio with player
 and seek bar, video info tiles.
@@ -43,6 +43,7 @@ from previewer_util import (
     pack_meta_grid,
     META_SIZE_CSS_CLASS,
     cover_round_path,
+    pick_icon,
 )
 
 # --- Optional modules (missing ones just reduce the previews) ---
@@ -859,6 +860,78 @@ _PLACEHOLDER_CACHE = {}
 _SHADOWED_PLACEHOLDER_CACHE = {}
 _MEDIA_COVER_DECODE_MAX = 640
 
+# 1.25.0: interactive image zoom, 1:1 loupe & lossless transform constants.
+_IMG_ZOOM_MIN = 0.1
+_IMG_ZOOM_MAX = 8.0
+_IMG_ZOOM_STEPS = (
+    0.1, 0.15, 0.25, 0.33, 0.5, 0.67, 0.75,
+    1.0, 1.25, 1.5, 2.0, 3.0, 4.0, 6.0, 8.0,
+)
+_IMG_ZOOM_WHEEL_STEP = 1.15
+_IMG_ZOOM_MAX_DIM = 4096
+_IMG_TOOLBAR_PAD = 34
+
+
+def _img_zoom_clamp(zoom):
+    return max(_IMG_ZOOM_MIN, min(_IMG_ZOOM_MAX, float(zoom)))
+
+
+def _img_zoom_next_step(cur_z, direction):
+    cur_z = float(cur_z)
+    if direction > 0:
+        for step in _IMG_ZOOM_STEPS:
+            if step > cur_z * 1.02:
+                return step
+        return _IMG_ZOOM_MAX
+    for step in reversed(_IMG_ZOOM_STEPS):
+        if step < cur_z * 0.98:
+            return step
+    return _IMG_ZOOM_MIN
+
+
+def _xform_compose_rotate(rot, flip_h, delta):
+    """Compose viewer-space rotation (+90 CW or -90 CCW) onto canonical
+    transform T(rot, flip_h) = Flip_H(flip_h) o Rot_CW(rot)."""
+    if flip_h:
+        rot = (rot - delta) % 360
+    else:
+        rot = (rot + delta) % 360
+    return rot, flip_h
+
+
+def _xform_compose_flip(rot, flip_h):
+    """Compose viewer-space horizontal flip onto T(rot, flip_h)."""
+    return rot, (not flip_h)
+
+
+def _apply_pixbuf_xform(pb, rot, flip_h):
+    """Apply canonical lossless transform T(rot, flip_h) to a GdkPixbuf."""
+    if pb is None:
+        return None
+    rot = rot % 360
+    if rot == 90:
+        pb = pb.rotate_simple(GdkPixbuf.PixbufRotation.CLOCKWISE)
+    elif rot == 180:
+        pb = pb.rotate_simple(GdkPixbuf.PixbufRotation.UPSIDEDOWN)
+    elif rot == 270:
+        pb = pb.rotate_simple(GdkPixbuf.PixbufRotation.COUNTERCLOCKWISE)
+    if flip_h and pb is not None:
+        pb = pb.flip(True)
+    return pb
+
+
+def _rsvg_render_size(handle, tw, th):
+    if not HAVE_CAIRO or handle is None or tw <= 0 or th <= 0:
+        return None
+    try:
+        surface = cairo.ImageSurface(cairo.FORMAT_ARGB32, int(tw), int(th))
+        ctx = cairo.Context(surface)
+        handle.render_document(ctx, Rsvg.Rectangle(
+            x=0.0, y=0.0, width=float(tw), height=float(th)))
+        return Gdk.pixbuf_get_from_surface(surface, 0, 0, int(tw), int(th))
+    except Exception:
+        return None
+
 
 # ========================== Renderer: media =================================
 
@@ -873,22 +946,25 @@ class MediaRendererMixin:
     _image_gen = 0
     _media_gen = 0
     _pos_last_sec = -1
+    _img_view = None
 
     # → REF MED-DOC-17
-    def _pack_image_capped(self, scroll):
+    def _pack_image_capped(self, scroll, controls=None):
         # → REF MED-SPLIT-1
         top = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
         # F38 strip fix: never align=CENTER the ScrolledWindow (it
-        # shrinks to ~0); halign/valign CENTER on the image instead.
+        # shrinks to ~0); halign/valign CENTER on the viewport child instead.
         try:
             vp = scroll.get_child()
-            img = vp.get_child() if vp is not None else None
-            if img is not None:
-                img.set_halign(Gtk.Align.CENTER)
-                img.set_valign(Gtk.Align.CENTER)
+            child = vp.get_child() if vp is not None else None
+            if child is not None:
+                child.set_halign(Gtk.Align.CENTER)
+                child.set_valign(Gtk.Align.CENTER)
         except Exception as e:
             dbg("media/_pack_image_capped: suppressed: %s" % e)
         top.pack_start(scroll, True, True, 0)
+        if controls is not None:
+            top.pack_start(controls, False, False, 0)
         bottom = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
         # F38: info area – _meta_grid packs the image table here.
         self._image_info_box = bottom
@@ -903,6 +979,557 @@ class MediaRendererMixin:
         sep.set_margin_bottom(8)
         self._content.pack_start(sep, False, True, 0)
         self._content.pack_start(bottom, True, True, 0)
+
+    def _make_img_tool_btn(self, icon_names, fallback, tooltip, callback):
+        btn = Gtk.Button()
+        btn.set_image(Gtk.Image.new_from_icon_name(
+            pick_icon(icon_names, fallback), Gtk.IconSize.MENU))
+        btn.set_relief(Gtk.ReliefStyle.NONE)
+        try:
+            btn.set_can_focus(False)
+        except Exception:
+            pass
+        btn.set_tooltip_text(tooltip)
+        btn.connect("clicked", callback)
+        return btn
+
+    def _attach_image_controls(self, scroll, item, path=None,
+                               orig_dims=None, svg_handle=None):
+        src = item["src"]
+        sw = src.get_width() if src is not None else 1
+        sh = src.get_height() if src is not None else 1
+        ow, oh = orig_dims if orig_dims else (sw, sh)
+        ow = max(1, int(ow))
+        oh = max(1, int(oh))
+        item["orig_w"] = ow
+        item["orig_h"] = oh
+        item["hpad"] = _IMG_TOOLBAR_PAD
+        item["zoom"] = None
+        item["on_scale"] = self._img_update_bar
+
+        # Wrap Gtk.Image inside a transparent EventBox so mouse drag-panning
+        # and double-click events work on the NO_WINDOW Gtk.Image without
+        # disturbing the Viewport's panel background CSS.
+        ebox = None
+        try:
+            vp = scroll.get_child()
+            img = vp.get_child() if vp is not None else None
+            if vp is not None and img is not None:
+                vp.remove(img)
+                ebox = Gtk.EventBox()
+                ebox.set_visible_window(False)
+                img.set_halign(Gtk.Align.CENTER)
+                img.set_valign(Gtk.Align.CENTER)
+                ebox.add(img)
+                ebox.set_halign(Gtk.Align.CENTER)
+                ebox.set_valign(Gtk.Align.CENTER)
+                ebox.add_events(
+                    Gdk.EventMask.BUTTON_PRESS_MASK
+                    | Gdk.EventMask.BUTTON_RELEASE_MASK
+                    | Gdk.EventMask.POINTER_MOTION_MASK
+                )
+                ebox.connect("button-press-event", self._on_img_btn_press)
+                ebox.connect("button-release-event", self._on_img_btn_release)
+                ebox.connect("motion-notify-event", self._on_img_motion)
+                vp.add(ebox)
+        except Exception as e:
+            dbg("media/_attach_image_controls: ebox wrap suppressed: %s" % e)
+
+        try:
+            scroll.add_events(
+                Gdk.EventMask.SCROLL_MASK | Gdk.EventMask.SMOOTH_SCROLL_MASK)
+            scroll.connect("scroll-event", self._on_img_scroll)
+        except Exception as e:
+            dbg("media/_attach_image_controls: scroll hook suppressed: %s" % e)
+
+        bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=2)
+        bar.set_halign(Gtk.Align.CENTER)
+        bar.set_margin_top(4)
+        bar.set_margin_bottom(2)
+
+        btn_out = self._make_img_tool_btn(
+            ("zoom-out-symbolic", "zoom-out"), "zoom-out",
+            _("Zoom out"), lambda *a: self._img_zoom_step(-1))
+        lbl_zoom = Gtk.Label(label="100 %")
+        lbl_zoom.get_style_context().add_class("dim-label")
+        lbl_zoom.set_width_chars(5)
+        lbl_zoom.set_xalign(0.5)
+        lbl_zoom.set_tooltip_text(_("Current zoom level"))
+        btn_in = self._make_img_tool_btn(
+            ("zoom-in-symbolic", "zoom-in"), "zoom-in",
+            _("Zoom in"), lambda *a: self._img_zoom_step(+1))
+        btn_fit = self._make_img_tool_btn(
+            ("zoom-fit-best-symbolic", "zoom-fit-best"), "zoom-fit-best",
+            _("Fit to panel"), lambda *a: self._img_set_zoom(None))
+        btn_100 = self._make_img_tool_btn(
+            ("zoom-original-symbolic", "zoom-original"), "zoom-original",
+            _("Original size (100%)"), lambda *a: self._img_set_zoom(1.0))
+
+        vsep = Gtk.Separator.new(Gtk.Orientation.VERTICAL)
+        vsep.set_margin_top(4)
+        vsep.set_margin_bottom(4)
+        vsep.set_margin_start(3)
+        vsep.set_margin_end(3)
+
+        btn_rot_l = self._make_img_tool_btn(
+            ("object-rotate-left-symbolic", "object-rotate-left"),
+            "object-rotate-left",
+            _("Rotate 90° left"), lambda *a: self._img_rotate(-90))
+        btn_rot_r = self._make_img_tool_btn(
+            ("object-rotate-right-symbolic", "object-rotate-right"),
+            "object-rotate-right",
+            _("Rotate 90° right"), lambda *a: self._img_rotate(90))
+        btn_flip_h = self._make_img_tool_btn(
+            ("object-flip-horizontal-symbolic", "object-flip-horizontal"),
+            "object-flip-horizontal",
+            _("Flip horizontally"), lambda *a: self._img_flip_h())
+
+        for w in (btn_out, lbl_zoom, btn_in, btn_fit, btn_100,
+                  vsep, btn_rot_l, btn_rot_r, btn_flip_h):
+            bar.pack_start(w, False, False, 0)
+
+        hires_loaded = (
+            svg_handle is None and sw >= min(ow, _IMG_ZOOM_MAX_DIM)
+            and sh >= min(oh, _IMG_ZOOM_MAX_DIM))
+        self._img_view = {
+            "item": item,
+            "path": path,
+            "gen": getattr(self, "_image_gen", 0),
+            "svg_handle": svg_handle,
+            "hires_loaded": hires_loaded,
+            "hires_loading": False,
+            "rot": 0,
+            "flip_h": False,
+            "lbl_zoom": lbl_zoom,
+            "btn_fit": btn_fit,
+            "btn_100": btn_100,
+            "btn_in": btn_in,
+            "btn_out": btn_out,
+            "ebox": ebox,
+            "drag": None,
+        }
+        self._img_update_bar()
+        return bar
+
+    def _img_current_zoom(self, st):
+        item = st["item"]
+        ow = float(item.get("orig_w") or 1)
+        dw = item.get("disp_w")
+        if item.get("zoom") is not None:
+            if dw:
+                return max(0.01, float(dw) / ow)
+            return float(item["zoom"])
+        if dw:
+            return max(0.01, float(dw) / ow)
+        src = item.get("src")
+        if src is not None:
+            return max(0.01, float(src.get_width()) / ow)
+        return 1.0
+
+    def _img_set_cursor(self, st, name):
+        ebox = st.get("ebox")
+        if ebox is None:
+            return
+        try:
+            win = ebox.get_window()
+            if win is None:
+                return
+            if not name:
+                win.set_cursor(None)
+                return
+            disp = win.get_display()
+            cur = Gdk.Cursor.new_from_name(disp, name)
+            win.set_cursor(cur)
+        except Exception:
+            pass
+
+    def _img_is_pannable(self, st):
+        item = st["item"]
+        if item.get("zoom") is None:
+            return False
+        try:
+            scroll = item["scroll"]
+            hadj = scroll.get_hadjustment()
+            vadj = scroll.get_vadjustment()
+            if hadj is not None and hadj.get_upper() > hadj.get_page_size() + 1:
+                return True
+            if vadj is not None and vadj.get_upper() > vadj.get_page_size() + 1:
+                return True
+        except Exception:
+            pass
+        return False
+
+    def _img_update_bar(self):
+        st = getattr(self, "_img_view", None)
+        if not st or getattr(self, "_destroyed", False):
+            return
+        item = st["item"]
+        zoom = item.get("zoom")
+        cur_z = self._img_current_zoom(st)
+        pct = max(1, int(round(cur_z * 100.0)))
+        try:
+            st["lbl_zoom"].set_text("%d %%" % pct)
+            st["btn_fit"].set_sensitive(zoom is not None)
+            st["btn_100"].set_sensitive(
+                not (zoom is not None and abs(zoom - 1.0) < 0.005))
+            st["btn_out"].set_sensitive(cur_z > _IMG_ZOOM_MIN + 1e-3)
+            st["btn_in"].set_sensitive(cur_z < _IMG_ZOOM_MAX - 1e-3)
+        except Exception as e:
+            dbg("media/_img_update_bar: suppressed: %s" % e)
+        if not st.get("drag"):
+            self._img_set_cursor(
+                st, "grab" if self._img_is_pannable(st) else None)
+
+    def _img_maybe_upgrade_hires(self, st, want_w, want_h):
+        item = st["item"]
+        src = item.get("src")
+        if src is None:
+            return
+        sw, sh = src.get_width(), src.get_height()
+        target_w = min(int(want_w), _IMG_ZOOM_MAX_DIM)
+        target_h = min(int(want_h), _IMG_ZOOM_MAX_DIM)
+        if target_w <= sw and target_h <= sh:
+            return
+
+        handle = st.get("svg_handle")
+        if handle is not None and HAVE_CAIRO:
+            # Re-render SVG sharply via Cairo at requested zoom size.
+            if (st["rot"] % 180) == 90:
+                base_w, base_h = target_h, target_w
+            else:
+                base_w, base_h = target_w, target_h
+            pb = _rsvg_render_size(handle, base_w, base_h)
+            if pb is not None:
+                pb = _apply_pixbuf_xform(pb, st["rot"], st["flip_h"])
+                if pb is not None:
+                    item["src"] = pb
+            return
+
+        path = st.get("path")
+        if not path or st.get("hires_loaded") or st.get("hires_loading"):
+            return
+        st["hires_loading"] = True
+        gen = st["gen"]
+
+        def _stale():
+            return (getattr(self, "_destroyed", False)
+                    or getattr(self, "_img_view", None) is not st
+                    or gen != getattr(self, "_image_gen", 0)
+                    or self._path != path)
+
+        def work():
+            if _stale():
+                return
+            data = None
+            try:
+                with open(path, "rb") as fh:
+                    data = fh.read(_IMAGE_FILE_CAP)
+            except Exception as exc:
+                dbg("Image hi-res read failed (%s): %s" % (path, exc))
+            if _stale():
+                return
+            try:
+                GLib.idle_add(self._img_hires_done, path, gen, st, data)
+            except Exception as exc:
+                dbg("Image hi-res return failed (%s): %s" % (path, exc))
+
+        try:
+            threading.Thread(target=work, daemon=True).start()
+        except Exception:
+            st["hires_loading"] = False
+
+    def _img_hires_done(self, path, gen, st, data):
+        st["hires_loading"] = False
+        if (getattr(self, "_destroyed", False)
+                or getattr(self, "_img_view", None) is not st
+                or gen != getattr(self, "_image_gen", 0)
+                or self._path != path):
+            return False
+        pb = None
+        if data is not None:
+            try:
+                pb = _pixbuf_from_bytes(
+                    data, max_w=_IMG_ZOOM_MAX_DIM, max_h=_IMG_ZOOM_MAX_DIM)
+            except Exception as exc:
+                dbg("Image hi-res decode failed (%s): %s" % (path, exc))
+        if pb is None:
+            try:
+                pb = GdkPixbuf.Pixbuf.new_from_file_at_scale(
+                    path, _IMG_ZOOM_MAX_DIM, _IMG_ZOOM_MAX_DIM, True)
+            except Exception:
+                pb = None
+        if pb is None:
+            return False
+        try:
+            pb = pb.apply_embedded_orientation()
+        except Exception as e:
+            dbg("media/_img_hires_done: orientation suppressed: %s" % e)
+        pb = _apply_pixbuf_xform(pb, st["rot"], st["flip_h"])
+        if pb is None:
+            return False
+        st["hires_loaded"] = True
+        item = st["item"]
+        item["src"] = pb
+        item["lastw"] = 0
+        item["lasth"] = -1
+        try:
+            self._scale_item(item)
+        except Exception as e:
+            dbg("media/_img_hires_done: rescale suppressed: %s" % e)
+        return False
+
+    def _img_restore_scroll_anchor(self, st, rx, ry, ax, ay):
+        if (getattr(self, "_destroyed", False)
+                or getattr(self, "_img_view", None) is not st):
+            return False
+        item = st["item"]
+        if item.get("zoom") is None:
+            return False
+        try:
+            scroll = item["scroll"]
+            hadj = scroll.get_hadjustment()
+            vadj = scroll.get_vadjustment()
+            nw = float(item.get("disp_w") or 1)
+            nh = float(item.get("disp_h") or 1)
+            if hadj is not None:
+                max_h = max(0.0, hadj.get_upper() - hadj.get_page_size())
+                hadj.set_value(max(0.0, min(max_h, rx * nw - ax)))
+            if vadj is not None:
+                max_v = max(0.0, vadj.get_upper() - vadj.get_page_size())
+                vadj.set_value(max(0.0, min(max_v, ry * nh - ay)))
+        except Exception as e:
+            dbg("media/_img_restore_scroll_anchor: suppressed: %s" % e)
+        self._img_update_bar()
+        return False
+
+    def _img_set_zoom(self, zoom, anchor=None):
+        st = getattr(self, "_img_view", None)
+        if not st or getattr(self, "_destroyed", False):
+            return
+        item = st["item"]
+        scroll = item["scroll"]
+
+        # Capture viewport-relative anchor before resizing so mouse-wheel
+        # and button zooming keep the focus spot steady.
+        anchor_state = None
+        if zoom is not None:
+            zoom = _img_zoom_clamp(zoom)
+            try:
+                hadj = scroll.get_hadjustment()
+                vadj = scroll.get_vadjustment()
+                ow_disp = float(item.get("disp_w") or 1)
+                oh_disp = float(item.get("disp_h") or 1)
+                ps_x = hadj.get_page_size() if hadj is not None else 0.0
+                ps_y = vadj.get_page_size() if vadj is not None else 0.0
+                hv = hadj.get_value() if hadj is not None else 0.0
+                vv = vadj.get_value() if vadj is not None else 0.0
+                ax = anchor[0] if anchor is not None else (ps_x * 0.5)
+                ay = anchor[1] if anchor is not None else (ps_y * 0.5)
+                # Account for centered image margin when smaller than viewport.
+                off_x = max(0.0, (ps_x - ow_disp) * 0.5)
+                off_y = max(0.0, (ps_y - oh_disp) * 0.5)
+                rx = max(0.0, min(1.0, (hv + ax - off_x) / ow_disp))
+                ry = max(0.0, min(1.0, (vv + ay - off_y) / oh_disp))
+                anchor_state = (rx, ry, ax, ay)
+            except Exception:
+                anchor_state = None
+
+            want_w = max(1, int(round((item.get("orig_w") or 1) * zoom)))
+            want_h = max(1, int(round((item.get("orig_h") or 1) * zoom)))
+            self._img_maybe_upgrade_hires(st, want_w, want_h)
+
+        item["zoom"] = zoom
+        item["lastw"] = 0
+        item["lasth"] = -1
+        try:
+            self._scale_item(item)
+        except Exception as e:
+            dbg("media/_img_set_zoom: rescale suppressed: %s" % e)
+        self._img_update_bar()
+        if anchor_state is not None:
+            try:
+                GLib.idle_add(self._img_restore_scroll_anchor,
+                              st, *anchor_state)
+            except Exception:
+                pass
+
+    def _img_zoom_step(self, direction, anchor=None):
+        st = getattr(self, "_img_view", None)
+        if not st or getattr(self, "_destroyed", False):
+            return
+        cur_z = self._img_current_zoom(st)
+        self._img_set_zoom(_img_zoom_next_step(cur_z, direction),
+                           anchor=anchor)
+
+    def _img_rotate(self, delta):
+        st = getattr(self, "_img_view", None)
+        if not st or getattr(self, "_destroyed", False):
+            return
+        item = st["item"]
+        src = item.get("src")
+        if src is None:
+            return
+        try:
+            rot_enum = (GdkPixbuf.PixbufRotation.CLOCKWISE if delta > 0
+                        else GdkPixbuf.PixbufRotation.COUNTERCLOCKWISE)
+            pb = src.rotate_simple(rot_enum)
+        except Exception as e:
+            dbg("media/_img_rotate: failed: %s" % e)
+            return
+        if pb is None:
+            return
+        st["rot"], st["flip_h"] = _xform_compose_rotate(
+            st["rot"], st["flip_h"], delta)
+        item["src"] = pb
+        item["orig_w"], item["orig_h"] = (
+            item.get("orig_h", pb.get_width()),
+            item.get("orig_w", pb.get_height()),
+        )
+        item["lastw"] = 0
+        item["lasth"] = -1
+        try:
+            self._scale_item(item)
+        except Exception as e:
+            dbg("media/_img_rotate: rescale suppressed: %s" % e)
+        self._img_update_bar()
+
+    def _img_flip_h(self):
+        st = getattr(self, "_img_view", None)
+        if not st or getattr(self, "_destroyed", False):
+            return
+        item = st["item"]
+        src = item.get("src")
+        if src is None:
+            return
+        try:
+            pb = src.flip(True)
+        except Exception as e:
+            dbg("media/_img_flip_h: failed: %s" % e)
+            return
+        if pb is None:
+            return
+        st["rot"], st["flip_h"] = _xform_compose_flip(
+            st["rot"], st["flip_h"])
+        item["src"] = pb
+        item["lastw"] = 0
+        item["lasth"] = -1
+        try:
+            self._scale_item(item)
+        except Exception as e:
+            dbg("media/_img_flip_h: rescale suppressed: %s" % e)
+        self._img_update_bar()
+
+    def _img_event_anchor(self, scroll, event):
+        try:
+            win = scroll.get_window()
+            alloc = scroll.get_allocation()
+            if win is not None and alloc.width > 0 and alloc.height > 0:
+                _ok, wx, wy = win.get_origin()
+                ax = float(event.x_root) - float(wx + alloc.x)
+                ay = float(event.y_root) - float(wy + alloc.y)
+                return (max(0.0, min(float(alloc.width), ax)),
+                        max(0.0, min(float(alloc.height), ay)))
+        except Exception:
+            pass
+        try:
+            return (float(event.x), float(event.y))
+        except Exception:
+            return None
+
+    def _on_img_scroll(self, widget, event):
+        st = getattr(self, "_img_view", None)
+        if not st or getattr(self, "_destroyed", False):
+            return False
+        factor = None
+        direction = getattr(event, "direction", None)
+        if direction == Gdk.ScrollDirection.UP:
+            factor = _IMG_ZOOM_WHEEL_STEP
+        elif direction == Gdk.ScrollDirection.DOWN:
+            factor = 1.0 / _IMG_ZOOM_WHEEL_STEP
+        elif direction == getattr(Gdk.ScrollDirection, "SMOOTH", None):
+            try:
+                ok, _dx, dy = event.get_scroll_deltas()
+            except Exception:
+                ok, dy = False, 0.0
+            if not ok or abs(dy) < 1e-4:
+                return False
+            dy = max(-3.0, min(3.0, float(dy)))
+            factor = _IMG_ZOOM_WHEEL_STEP ** (-dy)
+        if factor is None:
+            return False
+        cur_z = self._img_current_zoom(st)
+        new_z = _img_zoom_clamp(cur_z * factor)
+        anchor = self._img_event_anchor(st["item"]["scroll"], event)
+        self._img_set_zoom(new_z, anchor=anchor)
+        return True
+
+    def _on_img_btn_press(self, widget, event):
+        st = getattr(self, "_img_view", None)
+        if not st or getattr(self, "_destroyed", False):
+            return False
+        if getattr(event, "button", 0) != 1:
+            return False
+        dbl = getattr(Gdk.EventType, "DOUBLE_BUTTON_PRESS",
+                      getattr(Gdk.EventType, "_2BUTTON_PRESS", None))
+        if dbl is not None and getattr(event, "type", None) == dbl:
+            # Double-click toggles cleanly between Fit and 100% loupe.
+            item = st["item"]
+            if item.get("zoom") is None:
+                anchor = self._img_event_anchor(item["scroll"], event)
+                self._img_set_zoom(1.0, anchor=anchor)
+            else:
+                self._img_set_zoom(None)
+            st["drag"] = None
+            return True
+        if not self._img_is_pannable(st):
+            return False
+        try:
+            scroll = st["item"]["scroll"]
+            hadj = scroll.get_hadjustment()
+            vadj = scroll.get_vadjustment()
+            st["drag"] = (
+                float(event.x_root),
+                float(event.y_root),
+                hadj.get_value() if hadj is not None else 0.0,
+                vadj.get_value() if vadj is not None else 0.0,
+            )
+            self._img_set_cursor(st, "grabbing")
+            return True
+        except Exception:
+            st["drag"] = None
+            return False
+
+    def _on_img_motion(self, widget, event):
+        st = getattr(self, "_img_view", None)
+        if not st or not st.get("drag") or getattr(self, "_destroyed", False):
+            return False
+        try:
+            sx, sy, sh, sv = st["drag"]
+            dx = float(event.x_root) - sx
+            dy = float(event.y_root) - sy
+            scroll = st["item"]["scroll"]
+            hadj = scroll.get_hadjustment()
+            vadj = scroll.get_vadjustment()
+            if hadj is not None:
+                max_h = max(0.0, hadj.get_upper() - hadj.get_page_size())
+                hadj.set_value(max(0.0, min(max_h, sh - dx)))
+            if vadj is not None:
+                max_v = max(0.0, vadj.get_upper() - vadj.get_page_size())
+                vadj.set_value(max(0.0, min(max_v, sv - dy)))
+            return True
+        except Exception:
+            return False
+
+    def _on_img_btn_release(self, widget, event):
+        st = getattr(self, "_img_view", None)
+        if not st or getattr(event, "button", 0) != 1:
+            return False
+        if st.get("drag"):
+            st["drag"] = None
+            self._img_set_cursor(
+                st, "grab" if self._img_is_pannable(st) else None)
+            return True
+        return False
 
     # → REF MED-DOC-18
     def _image_split_sync(self, widget, allocation):
@@ -938,11 +1565,7 @@ class MediaRendererMixin:
                 return None
             tw = max(1, int(w * f))
             th = max(1, int(h * f))
-            surface = cairo.ImageSurface(cairo.FORMAT_ARGB32, tw, th)
-            ctx = cairo.Context(surface)
-            handle.render_document(ctx, Rsvg.Rectangle(
-                x=0.0, y=0.0, width=float(tw), height=float(th)))
-            pb = Gdk.pixbuf_get_from_surface(surface, 0, 0, tw, th)
+            pb = _rsvg_render_size(handle, tw, th)
             if pb is None:
                 return None
             return pb, (int(w), int(h))
@@ -979,12 +1602,16 @@ class MediaRendererMixin:
             pack_hint(self._content, _("Could not read SVG: %s") % err)
             self._render_generic()
             return
+        if dims is None:
+            dims = (pb.get_width(), pb.get_height())
         scroll = self._scaled_image(pb, MAX_IMAGE_HEIGHT, upscale=False,
                                     keep_height=True, frac_h=0.6)
-        self._pack_image_capped(scroll)
+        item = self._scale_items[-1] if self._scale_items else None
+        controls = (self._attach_image_controls(
+            scroll, item, path=path, orig_dims=dims, svg_handle=handle)
+            if item is not None else None)
+        self._pack_image_capped(scroll, controls=controls)
         try:
-            if dims is None:
-                dims = (pb.get_width(), pb.get_height())
             info = Gtk.Label(label=_("%d × %d px") % dims)
             info.get_style_context().add_class("dim-label")
             info.set_halign(Gtk.Align.START)
@@ -1119,16 +1746,20 @@ class MediaRendererMixin:
             (path, pb.get_width(), pb.get_height()))
         if pb.get_width() > 4096 or pb.get_height() > MAX_IMAGE_HEIGHT:
             pb = self._scale_pixbuf(pb, 4096, MAX_IMAGE_HEIGHT)
+        # Dimensions: the ORIGINAL sizes from the file header
+        # (size-prepared, before capping), not the decode size.
+        w = orig.get("w", pb.get_width())
+        h = orig.get("h", pb.get_height())
+        if (w > h) != (pb.get_width() > pb.get_height()):
+            w, h = h, w
         scroll = self._scaled_image(pb, MAX_IMAGE_HEIGHT, upscale=False,
                                     keep_height=True, frac_h=0.6)
-        self._pack_image_capped(scroll)
+        item = self._scale_items[-1] if self._scale_items else None
+        controls = (self._attach_image_controls(
+            scroll, item, path=path, orig_dims=(w, h))
+            if item is not None else None)
+        self._pack_image_capped(scroll, controls=controls)
         try:
-            # Dimensions: the ORIGINAL sizes from the file header
-            # (size-prepared, before capping), not the decode size.
-            w = orig.get("w", pb.get_width())
-            h = orig.get("h", pb.get_height())
-            if (w > h) != (pb.get_width() > pb.get_height()):
-                w, h = h, w
             # F36: the dimensions row moved into the photo info
             # table; further rows only if EXIF provides them.
             rows = [(_("Height"), "%d px" % h), (_("Width"), "%d px" % w)]
@@ -2381,7 +3012,7 @@ class MediaRendererMixin:
         return btn
 
 
-PREVIEWER_VERSION = "1.24.25"
+PREVIEWER_VERSION = "1.25.0"
 dbg("previewer_render_media %s loaded (F31: image/SVG/audio/video "
     "renderer; F79: Dauerplay toggle; R9/B7 discipline and caps stay)"
     % PREVIEWER_VERSION)

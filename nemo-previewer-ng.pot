@@ -6,7 +6,7 @@
 #, fuzzy
 msgid ""
 msgstr ""
-"Project-Id-Version: nemo-previewer-ng 1.24.25\n"
+"Project-Id-Version: nemo-previewer-ng 1.25.0\n"
 "Report-Msgid-Bugs-To: \n"
 "POT-Creation-Date: 2026-11-07 12:00+0000\n"
 "PO-Revision-Date: YEAR-MO-DA HO:MI+ZONE\n"
@@ -755,4 +755,28 @@ msgid "WOFF2 is not supported"
 msgstr ""
 
 msgid "Work"
+msgstr ""
+
+msgid "Current zoom level"
+msgstr ""
+
+msgid "Fit to panel"
+msgstr ""
+
+msgid "Flip horizontally"
+msgstr ""
+
+msgid "Original size (100%)"
+msgstr ""
+
+msgid "Rotate 90° left"
+msgstr ""
+
+msgid "Rotate 90° right"
+msgstr ""
+
+msgid "Zoom in"
+msgstr ""
+
+msgid "Zoom out"
 msgstr ""

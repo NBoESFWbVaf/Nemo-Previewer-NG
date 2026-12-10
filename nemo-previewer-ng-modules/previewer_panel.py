@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """
 nemo-previewer-ng
-previewer_panel.py – Version 1.24.25
+previewer_panel.py – Version 1.25.0
 
 Panel core: file-type dispatch, preview widgets and configuration;
 inherits the toolbar and renderer mixins and paints the panel
@@ -413,6 +413,8 @@ class PreviewPanel(PreviewToolbarMixin, MediaRendererMixin, DocsRendererMixin,
         # F38: 40% info area of the image split (set when
         # _pack_image_capped splits the column for an image preview).
         self._image_info_box = None
+        # 1.25.0: interactive image zoom/loupe and lossless transform state.
+        self._img_view = None
         # Background conversion for office documents (LibreOffice → PDF)
         self._office_job = None
         self._office_failed = set()
@@ -957,6 +959,7 @@ class PreviewPanel(PreviewToolbarMixin, MediaRendererMixin, DocsRendererMixin,
         self._scale_items = []
         # F38: release the info area of the last image preview.
         self._image_info_box = None
+        self._img_view = None
         # B3: drop stale audio player widget references on preview switch.
         self._btn_play = None
         self._btn_play_img = None
@@ -1293,12 +1296,59 @@ class PreviewPanel(PreviewToolbarMixin, MediaRendererMixin, DocsRendererMixin,
         sw, sh = src.get_width(), src.get_height()
         if sw <= 0 or sh <= 0:
             return
+        zoom = item.get("zoom")
+        if zoom is not None:
+            # 1.25.0: explicit zoom / 1:1 loupe mode relative to the
+            # logical original dimensions (capped at 4096 px per edge to
+            # prevent oversized GTK/X11 pixbuf allocations).
+            ow = item.get("orig_w") or sw
+            oh = item.get("orig_h") or sh
+            w = max(1, int(round(ow * zoom)))
+            h = max(1, int(round(oh * zoom)))
+            if w > 4096 or h > 4096:
+                cap = min(4096.0 / w, 4096.0 / h)
+                w = max(1, int(round(w * cap)))
+                h = max(1, int(round(h * cap)))
+            f = max(float(w) / sw, float(h) / sh)
+            if w == item["lastw"] and h == item.get("lasth", -1):
+                item["disp_w"] = w
+                item["disp_h"] = h
+                cb = item.get("on_scale")
+                if cb is not None:
+                    try:
+                        cb()
+                    except Exception as e:
+                        dbg("panel/_scale_item: on_scale suppressed: %s" % e)
+                return
+            item["lastw"] = w
+            item["lasth"] = h
+            item["disp_w"] = w
+            item["disp_h"] = h
+            item["had_zoom"] = True
+            if w == sw and h == sh:
+                item["img"].set_from_pixbuf(src)
+            else:
+                interp = (GdkPixbuf.InterpType.HYPER if f > 1.0
+                          else GdkPixbuf.InterpType.BILINEAR)
+                item["img"].set_from_pixbuf(src.scale_simple(w, h, interp))
+            # Never force the ScrolledWindow min height to the zoomed image
+            # height – keep the 60/40 column split intact and scroll inside it.
+            if item["keeph"]:
+                item["scroll"].set_min_content_height(-1)
+            cb = item.get("on_scale")
+            if cb is not None:
+                try:
+                    cb()
+                except Exception as e:
+                    dbg("panel/_scale_item: on_scale suppressed: %s" % e)
+            return
         maxh = item["maxh"]
         if item["frac"]:
             # 0.17.0: height cap – fraction of the COLUMN
             # HEIGHT (image preview: 60%), live on resize.
-            maxh = min(maxh, max(1, int(item["frac"] *
-                                        self._preview_height())))
+            hpad = item.get("hpad", 0)
+            avail_h = max(40, int(item["frac"] * self._preview_height()) - hpad)
+            maxh = min(maxh, avail_h)
         target = self._preview_width()
         f = float(target) / sw
         if f > 1.0:
@@ -1316,9 +1366,13 @@ class PreviewPanel(PreviewToolbarMixin, MediaRendererMixin, DocsRendererMixin,
         # at constant width (window taller/shorter).
         if (abs(w - item["lastw"]) < 4
                 and abs(h - item.get("lasth", -1)) < 4):
+            item["disp_w"] = w
+            item["disp_h"] = h
             return
         item["lastw"] = w
         item["lasth"] = h
+        item["disp_w"] = w
+        item["disp_h"] = h
         # P5: skip copy/resampling when the source already matches 1:1.
         if w == sw and h == sh:
             item["img"].set_from_pixbuf(src)
@@ -1331,6 +1385,18 @@ class PreviewPanel(PreviewToolbarMixin, MediaRendererMixin, DocsRendererMixin,
         if item["keeph"]:
             item["scroll"].set_min_content_height(h)
             item["scroll"].get_vadjustment().set_value(0)
+            if item.get("had_zoom"):
+                item["had_zoom"] = False
+                try:
+                    item["scroll"].get_hadjustment().set_value(0)
+                except Exception as e:
+                    dbg("panel/_scale_item: hadj reset suppressed: %s" % e)
+        cb = item.get("on_scale")
+        if cb is not None:
+            try:
+                cb()
+            except Exception as e:
+                dbg("panel/_scale_item: on_scale suppressed: %s" % e)
 
     # → REF PAN-DOC-16
     def _preview_width(self):
@@ -1798,6 +1864,7 @@ class PreviewPanel(PreviewToolbarMixin, MediaRendererMixin, DocsRendererMixin,
         self._aux_key = None
         self._aux_refresh = None
         self._aux_trigger = None
+        self._img_view = None
         # 1.2.4: drop the outer divider hook of the dead shell.
         if getattr(self, "_aux_outer_hid", None) is not None:
             try:
@@ -2717,7 +2784,7 @@ class PreviewPanel(PreviewToolbarMixin, MediaRendererMixin, DocsRendererMixin,
             dbg("panel/_update_rec_dot: suppressed: %s" % e)
 
 
-PREVIEWER_VERSION = "1.24.25"
+PREVIEWER_VERSION = "1.25.0"
 dbg("previewer_panel %s loaded (F28/F29/F31 core: dispatch, helpers, "
     "config; renderers and toolbar as mixins)"
     % PREVIEWER_VERSION)
