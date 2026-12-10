@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """
 nemo-previewer-ng
-previewer_panel.py – Version 1.24.23
+previewer_panel.py – Version 1.24.24
 
 Panel core: file-type dispatch, preview widgets and configuration;
 inherits the toolbar and renderer mixins and paints the panel
@@ -434,6 +434,10 @@ class PreviewPanel(PreviewToolbarMixin, MediaRendererMixin, DocsRendererMixin,
         self._pdf_scale_gen = 0
         # Image rescales run generation-guarded in idle steps.
         self._img_scale_gen = 0
+        # P5: generation counters for async image/media worker probes.
+        self._image_gen = 0
+        self._media_gen = 0
+        self._pos_last_sec = -1
         # F14: page indicator of the PDF preview + total page count
         self._pdf_page_label = None
         self._pdf_count = 0
@@ -971,7 +975,12 @@ class PreviewPanel(PreviewToolbarMixin, MediaRendererMixin, DocsRendererMixin,
         self._btn_dplay = None
         self._seek_scale = None
         self._pos_label = None
+        self._pos_last_sec = -1
         self._audio_err_shown = False
+        # P5: invalidate in-flight image/media worker probes when the
+        # panel switches away from the previous selection.
+        self._image_gen = getattr(self, "_image_gen", 0) + 1
+        self._media_gen = getattr(self, "_media_gen", 0) + 1
         # likewise the PDF page pixbufs; bump the render generation
         # so running idle feed steps (R2) abort instead of painting.
         self._pdf_src = None
@@ -1231,16 +1240,21 @@ class PreviewPanel(PreviewToolbarMixin, MediaRendererMixin, DocsRendererMixin,
             # F96: the stateful header arrow follows the live
             # state on every allocation.
             self._update_maxw_button()
-            # 0.17.0: height changes (window resize) also trigger a
-            # live adjustment – the height cap follows the column.
+            # 0.17.0/P5: coalesce image rescales when width and height
+            # change together in the same allocation.
+            need_scale = False
             if (height > 100
                     and abs(height - self._render_height) >= 12):
                 self._render_height = height
+                need_scale = True
+            width_changed = abs(width - self._render_width) >= 12
+            if width_changed:
+                self._render_width = width
+                need_scale = True
+            if need_scale:
                 self._apply_scale()
-            if abs(width - self._render_width) < 12:
+            if not width_changed:
                 return
-            self._render_width = width
-            self._apply_scale()
             self._apply_pdf_scale()
             # F68: the font waterfall re-renders asynchronously at
             # the settled width.
@@ -1261,9 +1275,9 @@ class PreviewPanel(PreviewToolbarMixin, MediaRendererMixin, DocsRendererMixin,
 
     # → REF PAN-DOC-14
     def _apply_scale(self):
-        # R3/B1: the rescale follows the pdf pattern (K12) – generation
-        # guard + one item per idle step, never a sync backlog.
-        if self._destroyed:
+        # R3/B1/P5: generation guard + one item per idle step; skip
+        # idle scheduling entirely when there are no scalable items.
+        if self._destroyed or not self._scale_items:
             return
         self._img_scale_gen += 1
         GLib.idle_add(self._scale_step, 0, self._img_scale_gen)
@@ -1317,10 +1331,14 @@ class PreviewPanel(PreviewToolbarMixin, MediaRendererMixin, DocsRendererMixin,
             return
         item["lastw"] = w
         item["lasth"] = h
-        # Interpolate better when upscaling
-        interp = (GdkPixbuf.InterpType.HYPER if f > 1.0
-                  else GdkPixbuf.InterpType.BILINEAR)
-        item["img"].set_from_pixbuf(src.scale_simple(w, h, interp))
+        # P5: skip copy/resampling when the source already matches 1:1.
+        if w == sw and h == sh:
+            item["img"].set_from_pixbuf(src)
+        else:
+            # Interpolate better when upscaling
+            interp = (GdkPixbuf.InterpType.HYPER if f > 1.0
+                      else GdkPixbuf.InterpType.BILINEAR)
+            item["img"].set_from_pixbuf(src.scale_simple(w, h, interp))
         # → REF PAN-BILD-1
         if item["keeph"]:
             item["scroll"].set_min_content_height(h)
@@ -1845,6 +1863,9 @@ class PreviewPanel(PreviewToolbarMixin, MediaRendererMixin, DocsRendererMixin,
         # file monitors so destroyed panels leak no inotify watches
         # or deferred callbacks.
         self._img_scale_gen = getattr(self, "_img_scale_gen", 0) + 1
+        self._image_gen = getattr(self, "_image_gen", 0) + 1
+        self._media_gen = getattr(self, "_media_gen", 0) + 1
+        self._pos_last_sec = -1
         self._scale_items = []
         self._pdf_gen = getattr(self, "_pdf_gen", 0) + 1
         self._pdf_scale_gen = getattr(self, "_pdf_scale_gen", 0) + 1
@@ -2708,7 +2729,7 @@ class PreviewPanel(PreviewToolbarMixin, MediaRendererMixin, DocsRendererMixin,
             dbg("panel/_update_rec_dot: suppressed: %s" % e)
 
 
-PREVIEWER_VERSION = "1.24.23"
+PREVIEWER_VERSION = "1.24.24"
 dbg("previewer_panel %s loaded (F28/F29/F31 core: dispatch, helpers, "
     "config; renderers and toolbar as mixins)"
     % PREVIEWER_VERSION)

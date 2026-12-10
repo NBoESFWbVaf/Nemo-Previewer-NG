@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """
 nemo-previewer-ng
-previewer_render_media.py – Version 1.24.23
+previewer_render_media.py – Version 1.24.24
 
 Media renderers: images and SVG (EXIF-aware), audio with player
 and seek bar, video info tiles.
@@ -145,39 +145,51 @@ def _mp3_frame_at(data, off):
 
 
 def _mp3_bitrate_mode(path):
-    # F76: CBR/VBR detection without a dependency: Xing marks VBR,
-    # LAME writes "Info" for CBR; otherwise the first and the last
-    # frame headers are compared (same bitrate = CBR).
+    # F76/P5: CBR/VBR detection without a dependency – single open +
+    # fstat, C-level 0xFF sync jumps, and proper seek past large ID3v2
+    # tags (e.g. embedded covers >64 KB).
     try:
-        size = os.path.getsize(path)
         with open(path, "rb") as fh:
+            size = os.fstat(fh.fileno()).st_size
             head = fh.read(65536)
-        if head[:3] == b"ID3":
-            skip = 6 + (((head[6] & 0x7F) << 21)
-                        | ((head[7] & 0x7F) << 14)
-                        | ((head[8] & 0x7F) << 7)
-                        | (head[9] & 0x7F))
-            head = head[skip:]
-        pos, first = 0, None
-        while pos < len(head) - 4:
-            first = _mp3_frame_at(head, pos)
-            if first:
-                break
-            pos += 1
-        if not first:
-            return None, None
-        win = head[pos + 4:pos + 4 + 96]
-        if win.find(b"Xing") >= 0 or win.find(b"VBRI") >= 0:
-            return "VBR", None
-        if win.find(b"Info") >= 0:
-            return "CBR", first[0]
-        with open(path, "rb") as fh:
+            if len(head) >= 10 and head[:3] == b"ID3":
+                skip = 10 + (((head[6] & 0x7F) << 21)
+                             | ((head[7] & 0x7F) << 14)
+                             | ((head[8] & 0x7F) << 7)
+                             | (head[9] & 0x7F))
+                if skip < len(head):
+                    head = head[skip:]
+                elif skip < size and skip <= 16 * 1024 * 1024:
+                    fh.seek(skip)
+                    head = fh.read(65536)
+                else:
+                    return None, None
+            pos, first = 0, None
+            limit = len(head) - 4
+            while pos < limit:
+                pos = head.find(b"\xff", pos, limit)
+                if pos < 0:
+                    break
+                first = _mp3_frame_at(head, pos)
+                if first:
+                    break
+                pos += 1
+            if not first:
+                return None, None
+            win = head[pos + 4:pos + 4 + 96]
+            if win.find(b"Xing") >= 0 or win.find(b"VBRI") >= 0:
+                return "VBR", None
+            if win.find(b"Info") >= 0:
+                return "CBR", first[0]
             fh.seek(max(0, size - 131072))
             tail = fh.read(131072)
         if tail[-128:-125] == b"TAG":
             tail = tail[:-128]
         tpos = len(tail) - 4
         while tpos >= 0:
+            tpos = tail.rfind(b"\xff", 0, tpos + 1)
+            if tpos < 0:
+                break
             last = _mp3_frame_at(tail, tpos)
             if last:
                 return ("CBR", first[0]) if last[0] == first[0] else (
@@ -238,6 +250,20 @@ _MEDIA_IMAGE_CAP = 32 * 1024 * 1024  # embedded cover from media tags
 # --- F36: photo metadata (EXIF) with stdlib only -----------------------------
 
 _EXIF_TYPE_SIZE = {1: 1, 2: 1, 3: 2, 4: 4, 5: 8, 7: 1, 9: 4, 10: 8}
+# P5: only extract the EXIF/GPS/sub-IFD tags actually displayed,
+# skipping huge MakerNote/thumbnail blobs during IFD traversal.
+_EXIF_WANTED_TAGS = frozenset((
+    0x0001, 0x0002, 0x0003, 0x0004,          # GPS lat/lon + refs
+    0x010F, 0x0110, 0x0132,                  # Make, Model, DateTime
+    0x829A, 0x829D,                          # ExposureTime, FNumber
+    0x8769, 0x8825,                          # ExifIFD, GPSInfo pointers
+    0x8827, 0x8833,                          # ISOSpeedRatings, ISOSpeed
+    0x9003, 0x9004,                          # DateTimeOriginal/Digitized
+    0x9201, 0x9202, 0x920A,                  # Shutter/Aperture/FocalLength
+    0xA002, 0xA003, 0xA405,                  # PixelX/YDimension, Focal35mm
+))
+_EXIF_TAG_VALUE_CAP = 4096
+_EXIF_HEAD_SCAN = 262144
 
 
 # → REF MED-DOC-2
@@ -250,7 +276,11 @@ def _exif_read_ifd(data, base, bo, off, out, depth=0):
         for i in range(n):
             e = off + 2 + i * 12
             tag, typ, cnt = struct.unpack_from(bo + "HHI", data, e)
+            if tag not in _EXIF_WANTED_TAGS:
+                continue
             size = _EXIF_TYPE_SIZE.get(typ, 1) * cnt
+            if size <= 0 or size > _EXIF_TAG_VALUE_CAP:
+                continue
             if size <= 4:
                 val = data[e + 8:e + 8 + size]
             else:
@@ -335,12 +365,24 @@ _XMP_STD = {"exif", "tiff", "x", "xmp", "xmpMM", "xmpBJ", "xmpRights",
             "stDim", "MicrosoftPhoto", "pdf", "xmpTPg", "xmpGImg"}
 
 
+# P5: precompiled XMP regexes + packet size cap against unbounded scans.
+_XMP_TAG_RE = re.compile(r"<[^>]+>")
+_XMP_LOC_ATTR_RE = re.compile(r'<[^>]*Iptc4xmpCore:Location="([^"]+)"')
+_XMP_LOC_ELEM_RE = re.compile(
+    r"<Iptc4xmpCore:Location>(.*?)</Iptc4xmpCore:Location>", re.S)
+_XMP_ELEM_RE = re.compile(r"<(\w+):(\w+)[^>]*>")
+_XMP_ATTR_RE = re.compile(r'(\w+):(\w+)="([^"]+)"')
+_XMP_MAX_BYTES = 512 * 1024
+
+
 # → REF MED-DOC-7
 def _xmp_clean(val):
-    val = re.sub(r"<[^>]+>", " ", val)
-    for a, b in (("&amp;", "&"), ("&lt;", "<"), ("&gt;", ">"),
-                 ("&quot;", '"'), ("&apos;", "'")):
-        val = val.replace(a, b)
+    if "<" in val:
+        val = _XMP_TAG_RE.sub(" ", val)
+    if "&" in val:
+        for a, b in (("&amp;", "&"), ("&lt;", "<"), ("&gt;", ">"),
+                     ("&quot;", '"'), ("&apos;", "'")):
+            val = val.replace(a, b)
     return " ".join(val.split())[:120]
 
 
@@ -352,25 +394,25 @@ def _xmp_parse(data):
         pos = data.find(b"http://ns.adobe.com/xap/1.0/", 0, 262144)
         if pos < 0:
             return out
-        start = data.find(b"<x:xmpmeta", pos)
-        end = data.find(b"</x:xmpmeta>", pos)
-        if start < 0 or end < 0 or end <= start:
+        start = data.find(b"<x:xmpmeta", pos, pos + 65536)
+        if start < 0:
+            return out
+        end = data.find(b"</x:xmpmeta>", start, start + _XMP_MAX_BYTES)
+        if end < 0 or end <= start:
             return out
         xmp = data[start:end + 12].decode("utf-8", "replace")
         # F38: "Location" – textual place from IPTC Core (digikam,
         # Lightroom); Adobe tools may write simple values as attributes.
-        m = (re.search(r'<[^>]*Iptc4xmpCore:Location="([^"]+)"', xmp)
-             or re.search(
-                 r"<Iptc4xmpCore:Location>(.*?)</Iptc4xmpCore:Location>",
-                 xmp, re.S))
-        if m:
-            loc = _xmp_clean(m.group(1))
-            if loc:
-                out["Location"] = loc
+        if "Iptc4xmpCore:Location" in xmp:
+            m = _XMP_LOC_ATTR_RE.search(xmp) or _XMP_LOC_ELEM_RE.search(xmp)
+            if m:
+                loc = _xmp_clean(m.group(1))
+                if loc:
+                    out["Location"] = loc
         # F38: user-defined fields – element form: opening tags and
         # matching end tags, never one nested match (→ REF MED-XMP-1).
         custom = {}
-        for m in re.finditer(r"<(\w+):(\w+)[^>]*>", xmp):
+        for m in _XMP_ELEM_RE.finditer(xmp):
             pfx, name = m.group(1), m.group(2)
             if pfx in _XMP_STD or name in _XMP_STD:
                 continue
@@ -380,15 +422,22 @@ def _xmp_parse(data):
             val = _xmp_clean(xmp[m.end():close])
             if val:
                 custom.setdefault("%s:%s" % (pfx, name), val)
+                if len(custom) >= 10:
+                    break
         # F38: user-defined fields – attribute form (simple values
         # without their own element, preferred by Adobe tools).
-        for m in re.finditer(r'(\w+):(\w+)="([^"]+)"', xmp):
-            pfx, name, val = m.group(1), m.group(2), m.group(3)
-            val = _xmp_clean(val)
-            if pfx not in _XMP_STD and name not in _XMP_STD and val:
-                custom.setdefault("%s:%s" % (pfx, name), val)
-        for key in list(custom)[:10]:
-            out[key] = custom[key]
+        if len(custom) < 10:
+            for m in _XMP_ATTR_RE.finditer(xmp):
+                pfx, name, val = m.group(1), m.group(2), m.group(3)
+                if pfx in _XMP_STD or name in _XMP_STD:
+                    continue
+                val = _xmp_clean(val)
+                if val:
+                    custom.setdefault("%s:%s" % (pfx, name), val)
+                    if len(custom) >= 10:
+                        break
+        for key, val in custom.items():
+            out[key] = val
     except Exception as e:
         dbg("media/_xmp_parse: suppressed: %s" % e)
     return out
@@ -410,55 +459,89 @@ def _exif_valid(data, base, bo, magic):
 
 
 # → REF MED-DOC-10
-def _exif_bases(data):
-    # → REF MED-EXIF-3
-    out, seen = [], set()
-    nul = bytes([0])
-    marker = b"Exif" + nul + nul
+def _exif_iter_bases(data):
+    # → REF MED-EXIF-3 / P5: lazy two-phase candidate generator –
+    # Phase 0 checks byte 0 (TIFF/RAW), Phase 1 scans the first 256 KB
+    # (JPEG/PNG/WebP/HEIC), Phase 2 falls back to the remainder ONLY if
+    # earlier candidates yielded no EXIF tags (avoids 5x 64 MB scans).
+    seen = set()
+    nul = b"\x00"
+    marker = b"Exif\x00\x00"
+    n = len(data)
 
-    def add(base, bo, magic):
+    def _check(base, bo, magic):
         if base in seen or not _exif_valid(data, base, bo, magic):
-            return
+            return None
         seen.add(base)
-        out.append((base, magic))
+        return (base, magic)
 
-    # 1. "Exif" marker anywhere in the buffer (F41 scanned only 256 KB).
-    pos = data.find(marker)
-    while pos >= 0:
-        base = pos + 6
-        # F36: skip padding between marker and TIFF head (0x00/0x20,
-        # partly Samsung/Olympus) – the head follows later.
-        stop = base + 16
-        while base < stop and data[base:base + 1] in (nul, b" "):
-            base += 1
-        head = data[base:base + 2]
-        add(base, "<" if head == b"II" else ">", True)
-        pos = data.find(marker, pos + 1)
-    # 2. Direct TIFF heads (II*/MM*) anywhere in the buffer.
-    for pat, bo in ((b"II*" + nul, "<"), (b"MM" + nul + b"*", ">")):
-        pos = data.find(pat)
+    # Phase 0: O(1) direct TIFF/RAW header at offset 0.
+    if n >= 8:
+        head4 = data[:4]
+        if head4 == b"II*\x00":
+            hit = _check(0, "<", True)
+            if hit is not None:
+                yield hit
+        elif head4 == b"MM\x00*":
+            hit = _check(0, ">", True)
+            if hit is not None:
+                yield hit
+        elif head4 in (b"IIRO", b"IIRS"):
+            hit = _check(0, "<", False)
+            if hit is not None:
+                yield hit
+
+    def _scan_window(start, end):
+        # 1. "Exif\0\0" marker with optional padding before TIFF header.
+        pos = data.find(marker, start, end)
         while pos >= 0:
-            add(pos, bo, True)
-            pos = data.find(pat, pos + 1)
-    # 3. Olympus ORF: IIRO/IIRS instead of II*/MM* – the IFD0
-    # pointer still sits at offset 4, only the 42 magic is missing.
-    for pat in (b"IIRO", b"IIRS"):
-        pos = data.find(pat)
-        while pos >= 0:
-            add(pos, "<", False)
-            pos = data.find(pat, pos + 1)
-    return out
+            base = pos + 6
+            stop = min(base + 16, n)
+            while base < stop and data[base:base + 1] in (nul, b" "):
+                base += 1
+            head = data[base:base + 2]
+            hit = _check(base, "<" if head == b"II" else ">", True)
+            if hit is not None:
+                yield hit
+            pos = data.find(marker, pos + 1, end)
+        # 2. Direct TIFF heads (II*/MM*).
+        for pat, bo in ((b"II*\x00", "<"), (b"MM\x00*", ">")):
+            pos = data.find(pat, start, end)
+            while pos >= 0:
+                hit = _check(pos, bo, True)
+                if hit is not None:
+                    yield hit
+                pos = data.find(pat, pos + 1, end)
+        # 3. Olympus ORF: IIRO/IIRS without 42 magic.
+        for pat in (b"IIRO", b"IIRS"):
+            pos = data.find(pat, start, end)
+            while pos >= 0:
+                hit = _check(pos, "<", False)
+                if hit is not None:
+                    yield hit
+                pos = data.find(pat, pos + 1, end)
+
+    head_end = min(n, _EXIF_HEAD_SCAN)
+    yield from _scan_window(0, head_end)
+    if n > head_end:
+        yield from _scan_window(max(0, head_end - 16), n)
+
+
+def _exif_bases(data):
+    return list(_exif_iter_bases(data))
 
 
 # → REF MED-DOC-11
 def _exif_parse(data):
-    # → REF MED-EXIF-2 (F42: Kandidaten-Schleife)
-    bases = _exif_bases(data)
-    dbg("EXIF: %d candidate(s)" % len(bases))
-    for base, magic in bases:
+    # → REF MED-EXIF-2 (F42: Kandidaten-Schleife, P5: lazy stop on first hit)
+    tried = 0
+    for base, magic in _exif_iter_bases(data):
+        tried += 1
         out = _exif_parse_at(data, base, magic)
         if out:
+            dbg("EXIF: hit on candidate %d (base %d)" % (tried, base))
             return out
+    dbg("EXIF: %d candidate(s), no tags" % tried)
     return {}
 
 
@@ -672,15 +755,19 @@ def _exiftool_kill_reap(proc):
         pass
 
 
-def _exiftool_tag_rows(path):
-    # F61/F50/S8: exiftool lines "Tag : value" split at the FIRST
+def _exiftool_tag_rows(path, cancel_cb=None):
+    # F61/F50/S8/P5: exiftool lines "Tag : value" split at the FIRST
     # colon, both sides stripped, 500-row cap, with `--`, 10 s
-    # timeout and 512 KB stdout cap against hostile files.
+    # timeout, 512 KB stdout cap, and live cancellation on selection
+    # switch / panel destroy so obsolete Perl workers are reaped fast.
     rows = []
     if not EXIFTOOL or not path or not os.path.isfile(path):
         return rows
+    if cancel_cb is not None and cancel_cb():
+        return rows
     capped = False
     timed_out = False
+    cancelled = False
     proc = None
     try:
         proc = subprocess.Popen(
@@ -698,14 +785,25 @@ def _exiftool_tag_rows(path):
         poller = select.poll()
         poller.register(fd, select.POLLIN)
         while True:
+            if cancel_cb is not None and cancel_cb():
+                cancelled = True
+                break
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 timed_out = True
                 break
-            events = poller.poll(max(1, int(remaining * 1000)))
+            poll_ms = max(1, int(remaining * 1000))
+            if cancel_cb is not None and poll_ms > 150:
+                poll_ms = 150
+            events = poller.poll(poll_ms)
             if not events:
-                timed_out = True
-                break
+                if cancel_cb is not None and cancel_cb():
+                    cancelled = True
+                    break
+                if time.monotonic() >= deadline:
+                    timed_out = True
+                    break
+                continue
             want = min(8192, _EXIFTOOL_MAX_BYTES - total + 1)
             data = os.read(fd, want)
             if not data:
@@ -717,6 +815,8 @@ def _exiftool_tag_rows(path):
                 break
             chunks.append(data)
             total += len(data)
+        if cancelled:
+            return rows
         text = b"".join(chunks).decode("utf-8", "replace")
         if capped and text and not text.endswith(("\n", "\r")):
             nl = text.rfind("\n")
@@ -731,7 +831,7 @@ def _exiftool_tag_rows(path):
                     proc.stdout.close()
             except Exception:
                 pass
-            if timed_out or capped:
+            if timed_out or capped or cancelled:
                 _exiftool_kill_reap(proc)
             else:
                 try:
@@ -753,6 +853,13 @@ def _exiftool_tag_rows(path):
     return rows
 
 
+# P5: static placeholder cover cache (audio/video tiles are invariant
+# across files; caching skips repeated 640x640 Cairo/PangoCairo paints).
+_PLACEHOLDER_CACHE = {}
+_SHADOWED_PLACEHOLDER_CACHE = {}
+_MEDIA_COVER_DECODE_MAX = 640
+
+
 # ========================== Renderer: media =================================
 
 
@@ -763,6 +870,9 @@ class MediaRendererMixin:
     _tags_title = None
     _tags_store = None
     _tags_gen = 0
+    _image_gen = 0
+    _media_gen = 0
+    _pos_last_sec = -1
 
     # → REF MED-DOC-17
     def _pack_image_capped(self, scroll):
@@ -888,12 +998,21 @@ class MediaRendererMixin:
     def _render_image(self, path):
         self._tags_aux_follow(_("EXIF details"))
         pack_hint(self._content, _("Loading image – one moment …"))
+        self._image_gen = getattr(self, "_image_gen", 0) + 1
+        gen = self._image_gen
         try:
             target_w = max(1024, self._preview_width() * 2)
         except Exception:
             target_w = 1024
 
+        def _stale():
+            return (getattr(self, "_destroyed", False)
+                    or gen != getattr(self, "_image_gen", 0)
+                    or self._path != path)
+
         def work():
+            if _stale():
+                return
             data, err, exif, xmp = None, None, None, None
             try:
                 with open(path, "rb") as fh:
@@ -902,14 +1021,20 @@ class MediaRendererMixin:
             except Exception as exc:
                 data, err = None, exc
                 dbg("Image read failed (%s): %s" % (path, exc))
+            if _stale():
+                return
             # F36: evaluate EXIF right in the worker – pure byte
             # work, fitting the R1/B7 thread discipline. F38: XMP too.
             if data:
                 exif = _exif_parse(data)
+                if _stale():
+                    return
                 xmp = _xmp_parse(data)
+            if _stale():
+                return
             try:
                 GLib.idle_add(self._image_probe_done,
-                              path, target_w, data, err, exif, xmp)
+                              path, target_w, data, err, exif, xmp, gen)
             except Exception as exc:
                 dbg("Image return failed (%s): %s"
                     % (path, exc))
@@ -928,26 +1053,31 @@ class MediaRendererMixin:
                     xmp = _xmp_parse(data)
             except Exception as exc:
                 data, err = None, exc
-            self._image_probe_done(path, target_w, data, err, exif, xmp)
+            self._image_probe_done(path, target_w, data, err, exif, xmp, gen)
 
     # → REF MED-DOC-22
     def _image_probe_done(self, path, target_w, data, err, exif=None,
-                          xmp=None):
-        # F71: a late worker delivery must not pack into a
-        # destroyed panel.
+                          xmp=None, gen=None):
+        # F71/P5: a late worker delivery must not pack into a
+        # destroyed panel or obsolete render generation.
         if getattr(self, "_destroyed", False):
             return False
-        if self._path != path:
+        if (self._path != path
+                or (gen is not None
+                    and gen != getattr(self, "_image_gen", 0))):
             dbg("Image result dropped, selection changed: %s" % path)
             return False      # selection changed meanwhile
         self._clear_content()
         pb, orig = None, {}
         if data is not None:
             try:
-                # The decode cap (0.9.2) stays: set_size shrinks at
-                # DECODE time – bomb images only cost the capped area.
+                # The decode cap (0.9.2/P5) stays: set_size shrinks at
+                # DECODE time – cap height to max(target_w, MAX_IMAGE_HEIGHT)
+                # so tall images do not decode at 2x height only to be
+                # immediately rescaled down after orientation fix.
                 pb = _pixbuf_from_bytes(
-                    data, max_w=target_w, max_h=2 * MAX_IMAGE_HEIGHT,
+                    data, max_w=target_w,
+                    max_h=max(target_w, MAX_IMAGE_HEIGHT),
                     orig=orig)
             except Exception as exc:
                 dbg("Image decode failed (%s): %s"
@@ -1033,6 +1163,8 @@ class MediaRendererMixin:
     # → REF MED-DOC-24
     def _media_probe_async(self, path, uri, finish, video=False):
         pack_hint(self._content, _("Reading media information – one moment …"))
+        self._media_gen = getattr(self, "_media_gen", 0) + 1
+        gen = self._media_gen
         _media_gi_warmup()
         try:
             try:
@@ -1051,15 +1183,24 @@ class MediaRendererMixin:
             # Without the Discoverer still build the UI (placeholder,
             # player) – do not get stuck on the hint.
             GLib.idle_add(self._media_probe_done, path, uri, finish,
-                          {}, -1, None)
+                          {}, -1, None, gen)
             return
 
+        def _stale():
+            return (getattr(self, "_destroyed", False)
+                    or gen != getattr(self, "_media_gen", 0)
+                    or self._path != path)
+
         def work():
+            if _stale():
+                return
             tags, duration, image_bytes = {}, -1, None
             clock_none = getattr(Gst, "CLOCK_TIME_NONE", (1 << 64) - 1)
             max_dur_ns = _MAX_MEDIA_DUR_SEC * Gst.SECOND
             try:
                 info = probe(uri)
+                if _stale():
+                    return
                 raw_dur = info.get_duration()
                 if (isinstance(raw_dur, int) and 0 <= raw_dur < clock_none
                         and raw_dur <= max_dur_ns):
@@ -1128,18 +1269,18 @@ class MediaRendererMixin:
                         tags["bitrate"] = streams[0].get_bitrate()
                 except Exception as e:
                     dbg("Audio bitrate unavailable: %s" % e)
-                if getattr(self, "_destroyed", False) or self._path != path:
+                if _stale():
                     return
                 if not video and path.lower().endswith(".mp3"):
                     tags["mp3_mode"], tags["mp3_bitrate"] = (
                         _mp3_bitrate_mode(path))
             except Exception as e:
                 dbg("Discoverer error: %s" % e)
-            if getattr(self, "_destroyed", False) or self._path != path:
+            if _stale():
                 return
             try:
                 GLib.idle_add(self._media_probe_done, path, uri, finish,
-                              tags, duration, image_bytes)
+                              tags, duration, image_bytes, gen)
             except Exception as e:
                 dbg("Discoverer idle return failed: %s" % e)
 
@@ -1148,24 +1289,30 @@ class MediaRendererMixin:
         except Exception as e:
             dbg("Discoverer thread start failed: %s" % e)
             GLib.idle_add(self._media_probe_done, path, uri, finish,
-                          {}, -1, None)
+                          {}, -1, None, gen)
 
     # → REF MED-DOC-25
     def _media_probe_done(self, path, uri, finish, tags, duration,
-                          image_bytes):
-        # F71: a late worker delivery must not pack into a
-        # destroyed panel.
+                          image_bytes, gen=None):
+        # F71/P5: a late worker delivery must not pack into a
+        # destroyed panel or obsolete media probe generation.
         if getattr(self, "_destroyed", False):
             return False
         # Selection changed meanwhile – drop the result.
-        if self._path != path:
+        if (self._path != path
+                or (gen is not None
+                    and gen != getattr(self, "_media_gen", 0))):
             return False
         pixbuf = None
         if image_bytes:
             try:
-                # 0.9.2: guarded loader with a decode cap (see
-                # _pixbuf_from_bytes) instead of a raw PixbufLoader.
-                pixbuf = _pixbuf_from_bytes(image_bytes)
+                # 0.9.2/P5: decode embedded cover/preview at 2x display
+                # size (640 px) instead of full 4096x4096 before shadow
+                # painting and 320 px display scaling.
+                pixbuf = _pixbuf_from_bytes(
+                    image_bytes,
+                    max_w=_MEDIA_COVER_DECODE_MAX,
+                    max_h=_MEDIA_COVER_DECODE_MAX)
             except Exception as exc:
                 dbg("Media image not displayable: %s" % exc)
         # Remove the reading hint and build the actual preview.
@@ -1192,6 +1339,10 @@ class MediaRendererMixin:
                                  grad=((0.145, 0.173, 0.216),
                                        (0.251, 0.204, 0.322)),
                                  perforations=False):
+        cache_key = (glyph, fallback_icon, grad, perforations)
+        cached = _PLACEHOLDER_CACHE.get(cache_key)
+        if cached is not None:
+            return cached
         size = 640
         try:
             if not HAVE_PANGOCAIRO:
@@ -1238,7 +1389,10 @@ class MediaRendererMixin:
             cr.set_source_rgba(1.0, 1.0, 1.0, 0.82)
             PangoCairo.update_layout(cr, layout)
             PangoCairo.show_layout(cr, layout)
-            return Gdk.pixbuf_get_from_surface(surf, 0, 0, size, size)
+            pb = Gdk.pixbuf_get_from_surface(surf, 0, 0, size, size)
+            if pb is not None:
+                _PLACEHOLDER_CACHE[cache_key] = pb
+            return pb
         except Exception as exc:
             dbg("Placeholder cover not drawable (%s) – icon fallback"
                 % exc)
@@ -1256,6 +1410,8 @@ class MediaRendererMixin:
                            0, 0, 1, 1, GdkPixbuf.InterpType.BILINEAR, 255)
         except Exception as e:
             dbg("media/_media_cover_placeholder: suppressed: %s" % e)
+        if pb is not None:
+            _PLACEHOLDER_CACHE[cache_key] = pb
         return pb
 
     # → REF MED-DOC-27
@@ -1362,13 +1518,18 @@ class MediaRendererMixin:
 
     # → REF MED-DOC-30
     def _finish_audio(self, path, uri, tags, duration, cover):
-        # F18: without an embedded cover (or if it was not
-        # decodable) show the placeholder tile – a uniform, calm look.
+        # F18/P5: without an embedded cover (or if it was not
+        # decodable) show the cached shadowed placeholder tile.
         if cover is None:
-            cover = self._media_cover_placeholder()
-        # F34: corners like the placeholder tile plus a small
-        # shadow – file cover and placeholder look the same.
-        cover = self._cover_shadowed(cover)
+            cover = _SHADOWED_PLACEHOLDER_CACHE.get("audio")
+            if cover is None:
+                cover = self._cover_shadowed(self._media_cover_placeholder())
+                if cover is not None:
+                    _SHADOWED_PLACEHOLDER_CACHE["audio"] = cover
+        else:
+            # F34: corners like the placeholder tile plus a small
+            # shadow – file cover and placeholder look the same.
+            cover = self._cover_shadowed(cover)
         scroll = self._scaled_image(cover, 320, upscale=False,
                                     keep_height=True)
         # F33: spacing between cover and play bar.
@@ -1570,6 +1731,7 @@ class MediaRendererMixin:
         player_box.pack_start(self._seek_scale, True, True, 0)
 
         self._pos_label = Gtk.Label(label="0:00")
+        self._pos_last_sec = 0
         player_box.pack_start(self._pos_label, False, False, 0)
         # F33: some spacing between play bar and information.
         player_box.set_margin_bottom(6)
@@ -1602,6 +1764,7 @@ class MediaRendererMixin:
                 Gst.SeekFlags.FLUSH | Gst.SeekFlags.KEY_UNIT, 0)
             self._playbin.set_state(Gst.State.PAUSED)
             self._set_play_icon(False)
+            self._pos_last_sec = 0
             if getattr(self, "_pos_label", None) is not None:
                 self._pos_label.set_text("0:00")
             if getattr(self, "_seek_scale", None) is not None:
@@ -1764,9 +1927,11 @@ class MediaRendererMixin:
             ok, pos = self._playbin.query_position(Gst.Format.TIME)
             ok2, dur = self._playbin.query_duration(Gst.Format.TIME)
             if ok and 0 <= pos < clock_none and pos <= max_dur_ns:
+                sec = pos // Gst.SECOND
                 lbl = getattr(self, "_pos_label", None)
-                if lbl is not None:
-                    lbl.set_text(format_seconds(pos // Gst.SECOND))
+                if lbl is not None and sec != getattr(self, "_pos_last_sec", -1):
+                    self._pos_last_sec = sec
+                    lbl.set_text(format_seconds(sec))
                 if ok2 and 0 < dur < clock_none and dur <= max_dur_ns:
                     # → REF MED-SEEK-1
                     self._ensure_seek_range(dur)
@@ -1818,6 +1983,7 @@ class MediaRendererMixin:
         self._dauerplay_watch(None)
         self._audio_path = None
         self._audio_err_shown = False
+        self._pos_last_sec = -1
         if self._progress_timer:
             try:
                 GLib.source_remove(self._progress_timer)
@@ -1980,26 +2146,32 @@ class MediaRendererMixin:
 
     # → REF MED-DAUERPLAY-1
     def _nemo_select_row(self, name, folder):
-        # 1.8.0: move Nemo's OWN selection row to the advanced-to
-        # file – the user watches the playlist position in the file
-        # list, not only in the preview. The extension runs inside
-        # the Nemo process, so its widgets are reachable: walk the
-        # visible Nemo toplevels, collect tree/icon views, match the
-        # row by file URI and move the selection there.
+        # 1.8.0/P5: move Nemo's OWN selection row to the advanced-to
+        # file – check this panel's own Nemo window first and stop as
+        # soon as the matching row has been selected.
         try:
             want = Gio.File.new_for_path(
                 os.path.join(folder, name)).get_uri()
+            own_win = getattr(self, "_window", None)
+            toplevels = []
+            if isinstance(own_win, Gtk.Window) and own_win.get_visible():
+                toplevels.append(own_win)
             for toplevel in Gtk.Window.list_toplevels():
+                if toplevel is own_win:
+                    continue
                 if not isinstance(toplevel, Gtk.Window):
                     continue
                 if not toplevel.get_visible():
                     continue
                 if "Nemo" not in type(toplevel).__name__:
                     continue
+                toplevels.append(toplevel)
+            for toplevel in toplevels:
                 views = []
                 self._nemo_collect_views(toplevel, views)
                 for view, kind in views:
-                    self._nemo_move_row_selection(view, kind, want)
+                    if self._nemo_move_row_selection(view, kind, want):
+                        return
         except Exception as e:
             dbg("media/_nemo_select_row: suppressed: %s" % e)
 
@@ -2022,11 +2194,11 @@ class MediaRendererMixin:
     def _nemo_move_row_selection(self, view, kind, want):
         # 1.8.0 helper: unselect all, select the matching row
         # (NemoListModel column 0 holds the Nemo.File) and scroll
-        # it into view, centered. No match -> no change.
+        # it into view, centered. Returns True on match.
         try:
             model = view.get_model()
             if model is None:
-                return
+                return False
             # 1.8.2: PyGObject quirk - Gtk built-in models return
             # (ok, iter) from get_iter_first/iter_next, C models
             # like NemoListModel return the iter directly (deploy
@@ -2048,7 +2220,7 @@ class MediaRendererMixin:
                         view.unselect_all()
                         view.select_path(path)
                         view.scroll_to_path(path, True, 0.5, 0.5)
-                    return
+                    return True
                 nxt = model.iter_next(it)
                 if isinstance(nxt, tuple):
                     ok, it = nxt
@@ -2056,6 +2228,7 @@ class MediaRendererMixin:
                     ok, it = nxt is not None, nxt
         except Exception as e:
             dbg("media/_nemo_move_row_selection: suppressed: %s" % e)
+        return False
 
     # → REF MED-DAUERPLAY-1
     def _nemo_row_uri(self, model, it):
@@ -2148,18 +2321,24 @@ class MediaRendererMixin:
 
     # → REF MED-DOC-48
     def _tags_aux_fill(self, path):
-        # R9: the exiftool worker is pure text work – the store
-        # is fed via idle_add in the GTK main loop (F66 II).
+        # R9/P5: the exiftool worker is pure text work – poll loop
+        # cancels and reaps the subprocess immediately if a newer
+        # request or panel teardown supersedes this generation.
         self._tags_gen += 1
         gen = self._tags_gen
 
+        def _cancelled():
+            return (getattr(self, "_destroyed", False)
+                    or gen != self._tags_gen)
+
         def worker():
-            rows = _exiftool_tag_rows(path)
+            rows = _exiftool_tag_rows(path, cancel_cb=_cancelled)
+            if _cancelled():
+                return
 
             def apply():
                 # Panel gone or a newer "more" request took over – drop.
-                if (getattr(self, "_destroyed", False)
-                        or gen != self._tags_gen):
+                if _cancelled():
                     return False
                 store = self._tags_store
                 if store is None:
@@ -2202,7 +2381,7 @@ class MediaRendererMixin:
         return btn
 
 
-PREVIEWER_VERSION = "1.24.23"
+PREVIEWER_VERSION = "1.24.24"
 dbg("previewer_render_media %s loaded (F31: image/SVG/audio/video "
     "renderer; F79: Dauerplay toggle; R9/B7 discipline and caps stay)"
     % PREVIEWER_VERSION)
