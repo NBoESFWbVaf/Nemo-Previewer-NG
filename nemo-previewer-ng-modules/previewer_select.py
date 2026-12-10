@@ -2,13 +2,14 @@
 # -*- coding: utf-8 -*-
 """
 nemo-previewer-ng
-previewer_select.py – Version 1.24.21
+previewer_select.py – Version 1.24.22
 
 Selection detection: reads the currently selected file from the
 Nemo view via selection signals, vtable access and GTK/ATK
 fallbacks.
 """
 
+from collections import deque
 import os
 import sys
 import traceback
@@ -32,10 +33,14 @@ from previewer_util import dbg, diag, VERBOSE_DIAG, type_name, walk
 # load instead of allocating ctypes type objects on every poll tick.
 _C_PTR_TO_PTR_FN = ctypes.CFUNCTYPE(ctypes.c_void_p, ctypes.c_void_p)
 _PYCAPSULE_FUNCS = None
-_NEMO_VIEW_GTYPE_UNSET = object()
-_NEMO_VIEW_GTYPE = _NEMO_VIEW_GTYPE_UNSET
+_NEMO_VIEW_GTYPE = None
 _SIGNAL_CACHE = {}
-_ATK_NODE_BUDGET = 400
+_ATK_NODE_BUDGET = 1200
+# Per view-type proven strategy caches: a strategy is only treated as
+# authoritative for empty results after it has actually returned a real
+# non-empty selection on this Nemo build & view class (→ REF SEL-DOC-19).
+_PROVEN_SOURCE = {}
+_VTABLE_PROVEN_VIEWS = set()
 
 
 def _pycapsule_funcs():
@@ -233,7 +238,7 @@ def _iface_file_name(api, file_ptr, ranges=None):
             return ""
         name_ptr = _read_cptr(iface, api["iface_name_off"])
         if name_ptr and _ptr_in_nemo(ranges, name_ptr):
-            raw = ctypes.cast(name_ptr, _C_PTR_TO_PTR_FN)(file_ptr)
+            raw = _C_PTR_TO_PTR_FN(name_ptr)(file_ptr)
             if raw:
                 try:
                     return ctypes.string_at(raw).decode("utf-8", "replace")
@@ -241,7 +246,7 @@ def _iface_file_name(api, file_ptr, ranges=None):
                     api["g_free"](raw)
         uri_ptr = _read_cptr(iface, api["iface_uri_off"])
         if uri_ptr and _ptr_in_nemo(ranges, uri_ptr):
-            raw = ctypes.cast(uri_ptr, _C_PTR_TO_PTR_FN)(file_ptr)
+            raw = _C_PTR_TO_PTR_FN(uri_ptr)(file_ptr)
             if raw:
                 try:
                     uri = ctypes.string_at(raw).decode("utf-8", "replace")
@@ -308,7 +313,7 @@ def _vtable_selection_names(view):
                     "the Nemo libraries – disabled")
             _NATIVE_VTABLE_BROKEN = True
             return None, False
-        peek = ctypes.cast(peek_ptr, _C_PTR_TO_PTR_FN)
+        peek = _C_PTR_TO_PTR_FN(peek_ptr)
         node = peek(ptr)
     except Exception as exc:
         if not _NATIVE_VTABLE_BROKEN:
@@ -503,24 +508,23 @@ def _atk_selection_objects(view, max_depth=12):
     root = _a11y_root(view)
     if root is None:
         return implementors
-    budget = [_ATK_NODE_BUDGET]
-
-    def collect(acc, depth):
-        if (acc is None or depth > max_depth or len(implementors) >= 8
-                or budget[0] <= 0):
-            return
-        budget[0] -= 1
+    # BFS guarantees shallow containers (canvas/tree) are visited before
+    # descending into hundreds of file leaf items.
+    queue = deque([(root, 0)])
+    visited = 0
+    while queue and len(implementors) < 8 and visited < _ATK_NODE_BUDGET:
+        acc, depth = queue.popleft()
+        if acc is None or depth > max_depth:
+            continue
+        visited += 1
         try:
             acc.get_selection_count()
             implementors.append(acc)   # implements AtkSelection
         except Exception:
             pass
-        for child in _atk_children(acc):
-            if budget[0] <= 0 or len(implementors) >= 8:
-                break
-            collect(child, depth + 1)
-
-    collect(root, 0)
+        if depth < max_depth and visited < _ATK_NODE_BUDGET:
+            for child in _atk_children(acc):
+                queue.append((child, depth + 1))
     return implementors
 
 
@@ -538,8 +542,10 @@ def is_nemo_view(w):
                 "NemoSearchRecentTreeView", "NemoQueryEditor"):
         return False
     try:
-        if _NEMO_VIEW_GTYPE is _NEMO_VIEW_GTYPE_UNSET:
-            _NEMO_VIEW_GTYPE = GObject.type_from_name("NemoView")
+        if not _NEMO_VIEW_GTYPE:
+            t = GObject.type_from_name("NemoView")
+            if t:
+                _NEMO_VIEW_GTYPE = t
         if _NEMO_VIEW_GTYPE:
             return GObject.type_is_a(w.__gtype__, _NEMO_VIEW_GTYPE)
     except Exception as e:
@@ -572,20 +578,32 @@ class SelectionReader:
     @staticmethod
     # → REF SEL-DOC-19
     def read(view, dir_path):
+        vtype = type_name(view)
+        strategies = [
+            # NemoView.peek_selection via the vtable is the
+            # primary API when supported on this Nemo build.
+            ("nemo-vtable", lambda: SelectionReader._read_nemo_vtable(
+                view, dir_path)),
+            ("iconview", lambda: SelectionReader._read_icon_view(
+                view, dir_path)),
+            ("treeview", lambda: SelectionReader._read_tree(
+                view, dir_path)),
+            ("atk-selection", lambda: SelectionReader._read_atk(view)),
+            ("atk-states", lambda: SelectionReader._read_atk_states(view)),
+            ("atk-focused", lambda: SelectionReader._read_atk_focused(
+                view, dir_path)),
+        ]
+        # Try the last proven working strategy for this view class first
+        # so active selections resolve in 1 step without blocking fallbacks.
+        proven = _PROVEN_SOURCE.get(vtype)
+        if proven and strategies[0][0] != proven:
+            for idx, item in enumerate(strategies):
+                if item[0] == proven:
+                    strategies.insert(0, strategies.pop(idx))
+                    break
+
         empty_source = None
-        for source, fetch in (
-                # NemoView.peek_selection via the vtable is the
-                # authoritative source: it works in every view.
-                ("nemo-vtable", lambda: SelectionReader._read_nemo_vtable(
-                    view, dir_path)),
-                ("iconview", lambda: SelectionReader._read_icon_view(
-                    view, dir_path)),
-                ("treeview", lambda: SelectionReader._read_tree(
-                    view, dir_path)),
-                ("atk-selection", lambda: SelectionReader._read_atk(view)),
-                ("atk-states", lambda: SelectionReader._read_atk_states(view)),
-                ("atk-focused", lambda: SelectionReader._read_atk_focused(
-                    view, dir_path))):
+        for source, fetch in strategies:
             try:
                 names = fetch()
             except Exception:
@@ -597,14 +615,18 @@ class SelectionReader:
                     # large multi-selections (e.g. Ctrl+A).
                     clean = [n.strip() for n in names if (n or "").strip()]
                     if clean:
+                        _PROVEN_SOURCE[vtype] = source
+                        _VTABLE_PROVEN_VIEWS.add(vtype)
                         return clean, source
                     continue
+                _PROVEN_SOURCE[vtype] = source
                 return SelectionReader._filter(names, dir_path), source
             if names == []:
-                if source == "nemo-vtable":
-                    # P3: authoritative empty GList from NemoView –
-                    # stop immediately instead of walking IconView,
-                    # TreeView, and 3x ATK trees on every poll tick.
+                # Only treat an empty nemo-vtable result as authoritative
+                # AFTER nemo-vtable has actually returned a non-empty
+                # selection for this view class – a blind vtable must
+                # never block GTK/ATK fallbacks (→ REF SEL-DOC-19).
+                if source == "nemo-vtable" and vtype in _VTABLE_PROVEN_VIEWS:
                     return [], source
                 if empty_source is None:
                     empty_source = source
@@ -718,12 +740,13 @@ class SelectionReader:
         if root is None:
             return None
         selected = []
-        budget = [_ATK_NODE_BUDGET]
-
-        def rec(acc, depth):
-            if acc is None or depth > 12 or budget[0] <= 0:
-                return
-            budget[0] -= 1
+        queue = deque([(root, 0)])
+        visited = 0
+        while queue and visited < _ATK_NODE_BUDGET:
+            acc, depth = queue.popleft()
+            if acc is None or depth > 12:
+                continue
+            visited += 1
             name = ""
             try:
                 name = acc.get_name() or ""
@@ -737,12 +760,9 @@ class SelectionReader:
                         selected.append(name)
                 except Exception:
                     pass
-            for child in _atk_children(acc):
-                if budget[0] <= 0:
-                    break
-                rec(child, depth + 1)
-
-        rec(root, 0)
+            if depth < 12 and visited < _ATK_NODE_BUDGET:
+                for child in _atk_children(acc):
+                    queue.append((child, depth + 1))
         return selected or None
 
     @staticmethod
@@ -754,13 +774,13 @@ class SelectionReader:
         if root is None:
             return None
         hits = []
-        budget = [_ATK_NODE_BUDGET]
-
-        def rec(acc, depth):
-            if (acc is None or depth > 12 or len(hits) > 1
-                    or budget[0] <= 0):
-                return
-            budget[0] -= 1
+        queue = deque([(root, 0)])
+        visited = 0
+        while queue and len(hits) <= 1 and visited < _ATK_NODE_BUDGET:
+            acc, depth = queue.popleft()
+            if acc is None or depth > 12:
+                continue
+            visited += 1
             focused, name = False, ""
             try:
                 name = (acc.get_name() or "").strip()
@@ -772,12 +792,11 @@ class SelectionReader:
             if focused and name and os.path.exists(
                     os.path.join(dir_path, name)):
                 hits.append(name)
-            for child in _atk_children(acc):
-                if len(hits) > 1 or budget[0] <= 0:
+                if len(hits) > 1:
                     break
-                rec(child, depth + 1)
-
-        rec(root, 0)
+            if depth < 12 and visited < _ATK_NODE_BUDGET:
+                for child in _atk_children(acc):
+                    queue.append((child, depth + 1))
         if len(hits) == 1:
             return hits
         return None
@@ -891,5 +910,5 @@ class SelectionReader:
 
 
 # Version: checked at load time by the entry point (previewer.py).
-PREVIEWER_VERSION = "1.24.21"
+PREVIEWER_VERSION = "1.24.22"
 dbg("previewer_select %s loaded" % PREVIEWER_VERSION)

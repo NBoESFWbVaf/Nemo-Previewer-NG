@@ -9,6 +9,14 @@ All notable changes to the Nemo Previewer are documented in this file. Format: [
 - Repo cleanup (user decision): the flat module copies in the repository root are gone – the seven `previewer_*.py` modules, `REFERENCE.md` and `po/de.po` live only in the subfolder `nemo-previewer-modules/`, as in the 1.0.0 release tree. The root keeps the entry point `previewer.py`, the docs and the pot file. The INSTALL copy steps now source the modules and the translation catalog from the subfolder (they had referenced root paths that the 1.0.0 tree no longer had). No code change, no version bump – the deployment layout is untouched.
 - Repo cleanup (user decision, follow-up): the two unused duplicate copies `previewer_render_select.py` and `previewer_render_util.py` in `nemo-previewer-modules/` are gone. They were byte-identical leftovers of the module-split era, imported by nothing (the code imports `previewer_select` and `previewer_util`); both were verified byte-identical to the current 1.19.3 modules immediately before deletion, so nothing newer was lost. The real modules are untouched. No code change, no version bump – the deployment layout is untouched.
 
+## \[1.24.22\] – 2026-12-09
+
+### Fixed
+
+- P3 follow-up (deploy feedback: preview pane visible but no file preview rendered):
+  - `previewer_select.py` (`SelectionReader.read`, `_iface_file_name`, `_vtable_selection_names`, `is_nemo_view`, `_atk_selection_objects`, `_read_atk_states`, `_read_atk_focused`): stop short-circuiting `SelectionReader.read()` on an empty `nemo-vtable` result before `nemo-vtable` has actually returned a non-empty selection for that view class — on Nemo builds where `peek_selection` returns `NULL`, the v1.24.21 early return blocked `iconview`, `treeview`, and `atk-*` fallbacks completely (`SEL-DOC-19`); prioritize the last proven working strategy per view class so active selections resolve in 1 step while keeping full fallback coverage; call pre-bound `_C_PTR_TO_PTR_FN(ptr)` directly instead of `ctypes.cast(ptr, _C_PTR_TO_PTR_FN)`; cache `NemoView` `GType` only when valid (non-zero); and switch bounded ATK traversals (`_ATK_NODE_BUDGET = 1200`) to breadth-first search so shallow containers and direct file items are never starved by deep sibling subtrees.
+  - `previewer.py` (`_refresh`, `_reconcile`): check `PreviewPanel._progress_timer` (the actual active audio playback timer) when deciding whether to pause hidden-panel polling.
+
 ## \[1.24.21\] – 2026-12-09
 
 ### Changed / Fixed
