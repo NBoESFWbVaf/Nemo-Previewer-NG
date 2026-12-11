@@ -2,11 +2,11 @@
 # -*- coding: utf-8 -*-
 """
 nemo-previewer-ng
-previewer_select.py – Version 1.27.0
+previewer_select.py – Version 1.28.0
 
 Selection detection: reads the currently selected file from the
 Nemo view via selection signals, vtable access and GTK/ATK
-fallbacks.
+fallbacks, with Dual-Pane (F3) active-pane and slot tracking.
 """
 
 from collections import deque
@@ -21,7 +21,7 @@ import gi
 gi.require_version('Gtk', '3.0')
 gi.require_version('Atk', '1.0')
 
-from gi.repository import GObject, Gtk, Gio, Atk
+from gi.repository import GObject, Gtk, Gio, GLib, Atk
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
 if _HERE not in sys.path:
@@ -223,6 +223,49 @@ def _name_from_uri(uri):
             return ""
 
 
+def _uri_parent_dir(uri):
+    if not uri or not isinstance(uri, str) or "://" not in uri:
+        return None
+    try:
+        path, _host = GLib.filename_from_uri(uri)
+        if path:
+            return os.path.dirname(path)
+    except Exception:
+        pass
+    try:
+        parsed = urllib.parse.urlparse(uri)
+        if parsed.scheme == "file" and parsed.path:
+            return os.path.dirname(urllib.parse.unquote(parsed.path))
+    except Exception:
+        pass
+    return None
+
+
+def _iface_file_uri(api, file_ptr, ranges=None):
+    try:
+        file_class = _read_cptr(file_ptr)
+        if not file_class:
+            return ""
+        iface = api["iface_peek"](file_class, api["iface_gtype"])
+        if not iface:
+            return ""
+        if ranges is None:
+            ranges = _nemo_addr_ranges()
+        if ranges is None:
+            return ""
+        uri_ptr = _read_cptr(iface, api["iface_uri_off"])
+        if uri_ptr and _ptr_in_nemo(ranges, uri_ptr):
+            raw = _C_PTR_TO_PTR_FN(uri_ptr)(file_ptr)
+            if raw:
+                try:
+                    return ctypes.string_at(raw).decode("utf-8", "replace")
+                finally:
+                    api["g_free"](raw)
+    except Exception:
+        return ""
+    return ""
+
+
 # → REF SEL-DOC-7
 def _iface_file_name(api, file_ptr, ranges=None):
     try:
@@ -244,27 +287,20 @@ def _iface_file_name(api, file_ptr, ranges=None):
                     return ctypes.string_at(raw).decode("utf-8", "replace")
                 finally:
                     api["g_free"](raw)
-        uri_ptr = _read_cptr(iface, api["iface_uri_off"])
-        if uri_ptr and _ptr_in_nemo(ranges, uri_ptr):
-            raw = _C_PTR_TO_PTR_FN(uri_ptr)(file_ptr)
-            if raw:
-                try:
-                    uri = ctypes.string_at(raw).decode("utf-8", "replace")
-                finally:
-                    api["g_free"](raw)
-                if uri:
-                    return _name_from_uri(uri)
+        uri = _iface_file_uri(api, file_ptr, ranges=ranges)
+        if uri:
+            return _name_from_uri(uri)
     except Exception:
         return ""
     return ""
 
 
 # → REF SEL-DOC-8
-def _vtable_selection_names(view):
+def _vtable_selection_info(view):
     global _NATIVE_VTABLE_BROKEN, _VTABLE_GUARD_WARNED
     api = _native_vtable_api()
     if api is None:
-        return None, False
+        return None, None, False
     ptr = _gobject_pointer(view)
     if not ptr or not api["is_a"](ptr, api["view_gtype"]):
         # Log once WHY the vtable route rejects this view –
@@ -295,7 +331,7 @@ def _vtable_selection_names(view):
                 info.append("gtype-Fehler: %r" % exc)
             dbg("VTable guard failed (%s): %s"
                 % (type_name(view), "; ".join(info)))
-        return None, False
+        return None, None, False
     try:
         class_ptr = _read_cptr(ptr)                 # GTypeInstance.g_class
         peek_ptr = _read_cptr(class_ptr, api["peek_offset"])
@@ -303,7 +339,7 @@ def _vtable_selection_names(view):
             if not _NATIVE_VTABLE_BROKEN:
                 dbg("VTable API: peek_selection pointer is NULL – disabled")
             _NATIVE_VTABLE_BROKEN = True
-            return None, False
+            return None, None, False
         # 0.9.2: wildcall guard – the pointer gets CALLED and must
         # therefore lie inside Nemo.
         ranges = _nemo_addr_ranges()
@@ -312,7 +348,7 @@ def _vtable_selection_names(view):
                 dbg("VTable API: peek_selection pointer outside "
                     "the Nemo libraries – disabled")
             _NATIVE_VTABLE_BROKEN = True
-            return None, False
+            return None, None, False
         peek = _C_PTR_TO_PTR_FN(peek_ptr)
         node = peek(ptr)
     except Exception as exc:
@@ -320,12 +356,13 @@ def _vtable_selection_names(view):
             dbg("VTable API: peek_selection call failed: %s "
                 "– disabled" % exc)
         _NATIVE_VTABLE_BROKEN = True
-        return None, False
+        return None, None, False
 
     names = []
     seen = set()
     saw_items = 0
     limit = 0
+    first_dir = None
     ptr_size = api["ptr_size"]
     is_a = api["is_a"]
     file_gtype = api["file_gtype"]
@@ -341,19 +378,27 @@ def _vtable_selection_names(view):
                     dbg("VTable API: selection item not a NemoFile – "
                         "disabled")
                 _NATIVE_VTABLE_BROKEN = True
-                return None, False
+                return None, None, False
             # 0.9.1: name/URI via the shared interface helper
             # (previously implemented identically inline).
             name = _iface_file_name(api, data, ranges=ranges)
             if name:
                 names.append(name)
+                if first_dir is None:
+                    uri = _iface_file_uri(api, data, ranges=ranges)
+                    first_dir = _uri_parent_dir(uri)
         node = _read_cptr(node, ptr_size)           # GList.next
         limit += 1
     if saw_items > 0 and not names:
         # P3: non-empty GList whose names could not be extracted – let
         # fallback readers try instead of claiming an empty selection.
-        return None, False
-    return names, True
+        return None, None, False
+    return names, first_dir, True
+
+
+def _vtable_selection_names(view):
+    names, _dir, supported = _vtable_selection_info(view)
+    return names, supported
 
 
 # → REF SEL-DOC-9
@@ -553,21 +598,183 @@ def is_nemo_view(w):
     return False
 
 
-# → REF SEL-DOC-17
-def find_view(window):
+# --- Dual-Pane (F3) view discovery & active-pane resolution (1.28.0) ------
+
+def _widget_in_subtree(widget, ancestor):
+    if widget is None or ancestor is None:
+        return False
+    if widget is ancestor:
+        return True
+    try:
+        return bool(widget.is_ancestor(ancestor))
+    except Exception:
+        cur = widget
+        steps = 0
+        while cur is not None and steps < 64:
+            if cur is ancestor:
+                return True
+            try:
+                cur = cur.get_parent()
+            except Exception:
+                return False
+            steps += 1
+        return False
+
+
+def view_pane(widget):
+    """Return the enclosing NemoWindowPane for a view or crowbar, else None."""
+    cur = widget
+    steps = 0
+    while cur is not None and steps < 64:
+        name = type_name(cur)
+        if name == "NemoWindowPane":
+            return cur
+        if ("pane" in name.lower()
+                and not isinstance(cur, Gtk.Paned)
+                and "paned" not in name.lower()):
+            return cur
+        try:
+            cur = cur.get_parent()
+        except Exception:
+            break
+        steps += 1
+    return None
+
+
+def view_slot(widget):
+    """Return the enclosing NemoWindowSlot (or Notebook tab page), else None."""
+    cur = widget
+    nb_page = None
+    steps = 0
+    while cur is not None and steps < 64:
+        name = type_name(cur)
+        if name == "NemoWindowSlot" or "windowslot" in name.lower():
+            return cur
+        try:
+            parent = cur.get_parent()
+        except Exception:
+            parent = None
+        if nb_page is None and parent is not None:
+            pname = type_name(parent)
+            if isinstance(parent, Gtk.Notebook) or "notebook" in pname.lower():
+                nb_page = cur
+        cur = parent
+        steps += 1
+    return nb_page
+
+
+def is_pane_inactive(widget):
+    """Return True if Nemo marked this view's pane with nemo-inactive-pane."""
+    pane = view_pane(widget)
+    cur = widget
+    steps = 0
+    while cur is not None and steps < 32:
+        try:
+            ctx = cur.get_style_context()
+            if ctx is not None and ctx.has_class("nemo-inactive-pane"):
+                return True
+        except Exception:
+            pass
+        if cur is pane:
+            break
+        try:
+            cur = cur.get_parent()
+        except Exception:
+            break
+        steps += 1
+    return False
+
+
+def find_views(window):
+    """Return all currently mapped and realized NemoView widgets in window."""
+    views = []
+    seen = set()
     try:
         for w in walk(window):
             if not is_nemo_view(w):
                 continue
+            wid = id(w)
+            if wid in seen:
+                continue
             try:
                 if w.get_mapped() and w.get_realized():
-                    return w
+                    seen.add(wid)
+                    views.append(w)
             except Exception:
-                # The widget may be mid-destruction.
                 continue
     except Exception as e:
-        dbg("select/find_view: suppressed: %s" % e)
-    return None
+        dbg("select/find_views: suppressed: %s" % e)
+    return views
+
+
+def find_active_view(window, current_view=None, views=None):
+    """Resolve the active NemoView (supports single-pane and F3 dual-pane)."""
+    if views is None:
+        views = find_views(window)
+    if not views:
+        return None
+    if len(views) == 1:
+        return views[0]
+
+    # 1. Focused widget inside a view or inside its enclosing NemoWindowPane.
+    try:
+        focus = window.get_focus()
+    except Exception:
+        focus = None
+    if focus is not None:
+        for v in views:
+            if _widget_in_subtree(focus, v):
+                return v
+        pane_hits = []
+        for v in views:
+            p = view_pane(v)
+            if p is not None and _widget_in_subtree(focus, p):
+                pane_hits.append(v)
+        if len(pane_hits) == 1:
+            return pane_hits[0]
+
+    # 2. Nemo's active-pane CSS marker (nemo-inactive-pane on inactive pane).
+    active_by_css = [v for v in views if not is_pane_inactive(v)]
+    if len(active_by_css) == 1:
+        return active_by_css[0]
+
+    # 3. Sticky active view (keeps active pane when focus is in preview panel).
+    if current_view is not None and current_view in views:
+        return current_view
+
+    return views[0]
+
+
+def pane_side_for_view(view, views, window=None):
+    """Return 'left' or 'right' in Dual-Pane (2+ views), else None."""
+    if view is None or not views or len(views) < 2:
+        return None
+    xs = []
+    for idx, v in enumerate(views):
+        x = None
+        if window is not None:
+            try:
+                res = v.translate_coordinates(window, 0, 0)
+                if isinstance(res, tuple) and len(res) >= 2:
+                    x = res[0]
+            except Exception:
+                x = None
+        if x is None:
+            try:
+                alloc = v.get_allocation()
+                x = alloc.x
+            except Exception:
+                x = idx * 100
+        xs.append((x, idx, v))
+    xs.sort(key=lambda item: (item[0], item[1]))
+    if xs[0][2] is view:
+        return "left"
+    return "right"
+
+
+# → REF SEL-DOC-17
+def find_view(window):
+    return find_active_view(window)
 
 
 # ============================ Selection readers =============================
@@ -578,12 +785,26 @@ class SelectionReader:
     @staticmethod
     # → REF SEL-DOC-19
     def read(view, dir_path):
+        names, _resolved_dir, source = SelectionReader.read_with_dir(
+            view, dir_path)
+        return names, source
+
+    @staticmethod
+    def read_with_dir(view, dir_path):
         vtype = type_name(view)
+        vtable_dir = [None]
+
+        def _fetch_vtable():
+            names, vdir = SelectionReader._read_nemo_vtable_with_dir(
+                view, dir_path)
+            if vdir:
+                vtable_dir[0] = vdir
+            return names
+
         strategies = [
             # NemoView.peek_selection via the vtable is the
             # primary API when supported on this Nemo build.
-            ("nemo-vtable", lambda: SelectionReader._read_nemo_vtable(
-                view, dir_path)),
+            ("nemo-vtable", _fetch_vtable),
             ("iconview", lambda: SelectionReader._read_icon_view(
                 view, dir_path)),
             ("treeview", lambda: SelectionReader._read_tree(
@@ -617,22 +838,22 @@ class SelectionReader:
                     if clean:
                         _PROVEN_SOURCE[vtype] = source
                         _VTABLE_PROVEN_VIEWS.add(vtype)
-                        return clean, source
+                        return clean, (vtable_dir[0] or dir_path), source
                     continue
                 _PROVEN_SOURCE[vtype] = source
-                return SelectionReader._filter(names, dir_path), source
+                return SelectionReader._filter(names, dir_path), dir_path, source
             if names == []:
                 # Only treat an empty nemo-vtable result as authoritative
                 # AFTER nemo-vtable has actually returned a non-empty
                 # selection for this view class – a blind vtable must
                 # never block GTK/ATK fallbacks (→ REF SEL-DOC-19).
                 if source == "nemo-vtable" and vtype in _VTABLE_PROVEN_VIEWS:
-                    return [], source
+                    return [], dir_path, source
                 if empty_source is None:
                     empty_source = source
         if empty_source is not None:
-            return [], empty_source
-        return None, None
+            return [], dir_path, empty_source
+        return None, dir_path, None
 
     @staticmethod
     def _filter(names, dir_path):
@@ -653,9 +874,9 @@ class SelectionReader:
 
     @staticmethod
     # → REF SEL-DOC-20
-    def _read_nemo_vtable(view, dir_path):
+    def _read_nemo_vtable_with_dir(view, dir_path):
         try:
-            names, supported = _vtable_selection_names(view)
+            names, vdir, supported = _vtable_selection_info(view)
         except Exception as exc:
             global _VTABLE_CRASH_WARNED
             if not _VTABLE_CRASH_WARNED:
@@ -663,9 +884,15 @@ class SelectionReader:
                 dbg("VTable route: unexpected exception (%s): %r – %s"
                     % (type_name(view), exc,
                        traceback.format_exc().strip().splitlines()[-1]))
-            return None
+            return None, None
         if not supported:
-            return None
+            return None, None
+        return names, vdir
+
+    @staticmethod
+    def _read_nemo_vtable(view, dir_path):
+        names, _vdir = SelectionReader._read_nemo_vtable_with_dir(
+            view, dir_path)
         return names
 
     @staticmethod
@@ -910,5 +1137,5 @@ class SelectionReader:
 
 
 # Version: checked at load time by the entry point (previewer.py).
-PREVIEWER_VERSION = "1.27.0"
+PREVIEWER_VERSION = "1.28.0"
 dbg("previewer_select %s loaded" % PREVIEWER_VERSION)

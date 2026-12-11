@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """
 nemo-previewer-ng
-previewer_panel.py – Version 1.27.0
+previewer_panel.py – Version 1.28.0
 
 Panel core: file-type dispatch, preview widgets and configuration;
 inherits the toolbar and renderer mixins and paints the panel
@@ -629,6 +629,15 @@ class PreviewPanel(PreviewToolbarMixin, MediaRendererMixin, DocsRendererMixin,
         # The stateful arrow on the left handles both expanding and
         # resetting the column width (right reset arrow removed in 1.24.25).
 
+        # 1.28.0: subtle Dual-Pane (F3) active-pane indicator – hidden in
+        # single-pane mode, shows "Left pane" / "Right pane" when two panes
+        # are open side by side.
+        self._pane_label = Gtk.Label(label="")
+        self._pane_label.get_style_context().add_class("dim-label")
+        self._pane_label.set_no_show_all(True)
+        self._pane_label.hide()
+        header.pack_end(self._pane_label, False, False, 4)
+
         self.pack_start(header, False, False, 0)
         self._separator = Gtk.Separator(orientation=Gtk.Orientation.HORIZONTAL)
         self.pack_start(self._separator, False, False, 0)
@@ -893,6 +902,24 @@ class PreviewPanel(PreviewToolbarMixin, MediaRendererMixin, DocsRendererMixin,
 
 
     # ------------------------------ Selection ------------------------------
+
+    def set_pane_indicator(self, side):
+        """Show a quiet Left/Right pane label in F3 Dual-Pane, hide in single-pane."""
+        lbl = getattr(self, "_pane_label", None)
+        if lbl is None:
+            return
+        try:
+            if side == "left":
+                lbl.set_text(_("Left pane"))
+                lbl.show()
+            elif side == "right":
+                lbl.set_text(_("Right pane"))
+                lbl.show()
+            else:
+                lbl.set_text("")
+                lbl.hide()
+        except Exception as e:
+            dbg("panel/set_pane_indicator: suppressed: %s" % e)
 
     # → REF PAN-DOC-10
     def set_selection(self, names, dir_path):
@@ -2879,7 +2906,7 @@ class PreviewPanel(PreviewToolbarMixin, MediaRendererMixin, DocsRendererMixin,
             dbg("panel/_update_rec_dot: suppressed: %s" % e)
 
 
-PREVIEWER_VERSION = "1.27.0"
+PREVIEWER_VERSION = "1.28.0"
 dbg("previewer_panel %s loaded (F28/F29/F31 core: dispatch, helpers, "
     "config; renderers and toolbar as mixins)"
     % PREVIEWER_VERSION)

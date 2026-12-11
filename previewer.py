@@ -2,11 +2,12 @@
 # -*- coding: utf-8 -*-
 """
 nemo-previewer-ng
-previewer.py – Version 1.27.0
+previewer.py – Version 1.28.0
 
 Entry point and Nemo integration: injects the preview panel into
-every Nemo window, loads the seven modules from the
-nemo-previewer-ng-modules subfolder and enforces the version lock.
+every Nemo window (single-pane and F3 dual-pane), loads the seven
+modules from the nemo-previewer-ng-modules subfolder and enforces
+the version lock.
 """
 
 import sys
@@ -48,14 +49,17 @@ dbg("Module dir: %s"
     % (_MODDIR if os.path.isdir(_MODDIR)
        else "(flat install)"))
 from previewer_select import (
-    find_view, selection_signals, SelectionReader,
+    find_view, find_views, find_active_view,
+    view_slot, view_pane, is_pane_inactive, pane_side_for_view,
+    _widget_in_subtree,
+    selection_signals, SelectionReader,
     _atk_children, _dump_widget_tree,
 )
 from previewer_panel import PreviewPanel
 
 # PREVIEWER_VERSION must be identical in all eight modules; the entry
 # point checks loaded modules and warns about outdated copies.
-PREVIEWER_VERSION = "1.27.0"
+PREVIEWER_VERSION = "1.28.0"
 import previewer_util
 import previewer_select
 import previewer_panel
@@ -87,6 +91,14 @@ class PanelState:
         self.dir_path = None
         self.view = None
         self.view_handlers = []
+        # 1.28.0: Dual-Pane (F3) tracking – handlers per mapped view,
+        # directory per slot/pane/crowbar, active pane side & focus hook.
+        self.tracked_views = {}
+        self.slot_dirs = {}
+        self.pane_dirs = {}
+        self.crowbar_dirs = {}
+        self.pane_side = None
+        self._focus_hid = 0
         self.poll_id = 0
         self._refresh_idle_id = 0
         self.destroyed = False
@@ -104,6 +116,13 @@ class PanelState:
         # when the panel is unhidden.
         self.panel.aux_shell.connect(
             "notify::visible", self._on_panel_visibility)
+        # 1.28.0: instant Dual-Pane switch when focus moves between panes
+        # (mouse click, F6, Tab); clicks inside the preview panel are ignored.
+        try:
+            self._focus_hid = self.window.connect(
+                "set-focus", _on_window_focus, self)
+        except Exception as e:
+            dbg("previewer/PanelState: set-focus connect suppressed: %s" % e)
 
     # → REF ENT-DOC-2
     def _install_toolbar_toggle(self):
@@ -255,40 +274,179 @@ def _uri_to_dir(uri):
             return None
 
 
-def _live_view(st):
-    # P3: O(1) steady-state check – if the cached NemoView is still
-    # mapped, realized, and living inside our attached HPaned, skip
-    # walking the entire Nemo window widget tree.
-    v = st.view
-    if v is not None:
+def _register_crowbar_dir(st, crowbar, dir_path):
+    """Associate a Nemo location crowbar's slot & pane with its folder path."""
+    if not dir_path:
+        return None, None
+    try:
+        crowbar._previewer_dir = dir_path
+    except Exception:
+        pass
+    st.crowbar_dirs[crowbar] = dir_path
+    if not getattr(crowbar, "_previewer_cb_cleanup", False):
         try:
-            if (v.get_mapped() and v.get_realized()
-                    and st.hpaned.get_parent() is not None
-                    and v.is_ancestor(st.hpaned)):
-                return v
+            crowbar._previewer_cb_cleanup = True
+            crowbar.connect(
+                "destroy",
+                lambda w, _st=st: _st.crowbar_dirs.pop(w, None))
         except Exception:
             pass
+    slot = view_slot(crowbar)
+    if slot is not None:
+        st.slot_dirs[slot] = dir_path
+        if not getattr(slot, "_previewer_slot_cleanup", False):
+            try:
+                slot._previewer_slot_cleanup = True
+                slot.connect(
+                    "destroy",
+                    lambda w, _st=st: _st.slot_dirs.pop(w, None))
+            except Exception:
+                pass
+    pane = view_pane(crowbar)
+    if pane is not None:
+        st.pane_dirs[pane] = dir_path
+        if not getattr(pane, "_previewer_pane_cleanup", False):
+            try:
+                pane._previewer_pane_cleanup = True
+                pane.connect(
+                    "destroy",
+                    lambda w, _st=st: _st.pane_dirs.pop(w, None))
+            except Exception:
+                pass
+    return slot, pane
+
+
+def _resolve_dir_for_view(st, view):
+    """Resolve the folder path for a specific NemoView (supports Dual-Pane)."""
+    if view is not None:
+        slot = view_slot(view)
+        if slot is not None:
+            d = st.slot_dirs.get(slot)
+            if d:
+                return d
+            for cb, d in list(st.crowbar_dirs.items()):
+                if _widget_in_subtree(cb, slot):
+                    return d
+        pane = view_pane(view)
+        if pane is not None:
+            d = st.pane_dirs.get(pane)
+            if d:
+                return d
+            for cb, d in list(st.crowbar_dirs.items()):
+                if _widget_in_subtree(cb, pane):
+                    return d
+    return st.dir_path
+
+
+def _update_pane_side(st, active_view, views):
+    side = pane_side_for_view(active_view, views, window=st.window)
+    if side != st.pane_side:
+        st.pane_side = side
+        setter = getattr(st.panel, "set_pane_indicator", None)
+        if callable(setter):
+            setter(side)
+
+
+def _disconnect_handlers(handlers):
+    for obj, hid in handlers:
+        try:
+            if obj.handler_is_connected(hid):
+                obj.disconnect(hid)
+        except Exception as e:
+            dbg("previewer/_disconnect_handlers: suppressed: %s" % e)
+
+
+def _sync_tracked_views(st, views):
+    """Keep selection signals connected to ALL mapped NemoViews (single & F3)."""
+    live_set = set(views)
+    for old_v in list(st.tracked_views.keys()):
+        if old_v not in live_set:
+            _disconnect_handlers(st.tracked_views.pop(old_v, []))
+    for v in views:
+        if v not in st.tracked_views:
+            try:
+                st.tracked_views[v] = _connect_view_signals(st, v)
+            except Exception:
+                traceback.print_exc()
+                st.tracked_views[v] = []
+
+
+def _on_window_focus(window, focus_widget, st):
+    """React immediately when focus moves between left and right F3 panes."""
+    if st.destroyed or focus_widget is None:
+        return
+    try:
+        # Clicking inside our own preview panel must never alter active pane.
+        if _widget_in_subtree(focus_widget, st.panel.aux_shell):
+            return
+        matched = None
+        tracked = list(st.tracked_views.keys())
+        for v in tracked:
+            if _widget_in_subtree(focus_widget, v):
+                matched = v
+                break
+        if matched is None and len(tracked) >= 2:
+            pane_hits = []
+            for v in tracked:
+                p = view_pane(v)
+                if p is not None and _widget_in_subtree(focus_widget, p):
+                    pane_hits.append(v)
+            if len(pane_hits) == 1:
+                matched = pane_hits[0]
+        if matched is not None:
+            if matched is not st.view:
+                st.view = matched
+                _update_pane_side(st, matched, tracked)
+                dbg("Dual-Pane focus switched to %s (%s)"
+                    % (type_name(matched), st.pane_side or "single"))
+                _refresh_soon(st)
+            return
+        # Brand-new F3 pane may receive focus before the next poll tick.
+        if st.hpaned.get_parent() is not None and _widget_in_subtree(
+                focus_widget, st.hpaned):
+            _refresh_soon(st)
+    except Exception as e:
+        dbg("previewer/_on_window_focus: suppressed: %s" % e)
+
+
+def _live_view(st):
+    # 1.28.0: resolve the active NemoView across single-pane and F3 dual-pane
+    # and keep signal tracking synchronized across all mapped views.
+    views = find_views(st.window)
+    if views:
+        _sync_tracked_views(st, views)
+        active = find_active_view(
+            st.window, current_view=st.view, views=views)
+        if active is not None:
+            st.view = active
+            _update_pane_side(st, active, views)
+            return active
     return find_view(st.window)
 
 
 # → REF ENT-DOC-10
 def _reconcile(st):
-    # P3: fast-path for steady state (returns the live view so _poll
-    # passes it straight to _refresh without walking the window twice).
-    v = st.view
-    if v is not None:
-        try:
-            if (v.get_mapped() and v.get_realized()
-                    and st.hpaned.get_parent() is not None
-                    and v.is_ancestor(st.hpaned)):
-                return v
-        except Exception:
-            pass
-
     window = st.window
-    view = find_view(window)
+    views = find_views(window)
+    if not views:
+        return None
+    view = find_active_view(window, current_view=st.view, views=views)
     if view is None:
         return None
+
+    # Steady-state fast-path (single-pane AND F3 dual-pane once injected):
+    # content_paned already wraps both panes inside st.hpaned, so F3 toggle
+    # needs zero reparenting – only sync tracked views & active pane.
+    try:
+        if (st.hpaned.get_parent() is not None
+                and view.get_mapped() and view.get_realized()
+                and view.is_ancestor(st.hpaned)):
+            _sync_tracked_views(st, views)
+            st._view_ok(view)
+            _update_pane_side(st, view, views)
+            return view
+    except Exception:
+        pass
 
     try:
         kids = window.get_children()
@@ -324,13 +482,17 @@ def _reconcile(st):
     # If the view already sits under our HPaned, the found node IS our
     # own HPaned – already injected; re-injecting would destroy the tree.
     if target is st.hpaned:
+        _sync_tracked_views(st, views)
         st._view_ok(view)
+        _update_pane_side(st, view, views)
         return view
 
     # Already correctly injected?
     if (st.hpaned.get_parent() is top_box
             and st.hpaned.get_child1() is target):
+        _sync_tracked_views(st, views)
         st._view_ok(view)
+        _update_pane_side(st, view, views)
         return view
 
     # Inject anew: undo the old state
@@ -380,7 +542,9 @@ def _reconcile(st):
         traceback.print_exc()
         return None
 
+    _sync_tracked_views(st, views)
     st._view_ok(view)
+    _update_pane_side(st, view, views)
     return view
 
 
@@ -419,6 +583,29 @@ def _detach(st):
 # → REF ENT-DOC-12
 def _connect_view_signals(st, view):
     names_found = set()
+    handlers = []
+
+    def _on_view_signal(_w, _s, _v=view):
+        diag("Signal %s received (%s)" % (_s, type_name(_w)))
+        # In Dual-Pane (F3), promote the signaling view if it is active
+        # (has focus or is not marked nemo-inactive-pane), so clicking in
+        # the second pane switches preview immediately while background
+        # reloads in the inactive pane do not steal focus.
+        if len(st.tracked_views) <= 1:
+            st.view = _v
+        else:
+            try:
+                focus = st.window.get_focus()
+            except Exception:
+                focus = None
+            in_focus = (focus is not None and _widget_in_subtree(focus, _v))
+            if in_focus or not is_pane_inactive(_v):
+                if st.view is not _v:
+                    st.view = _v
+                    _update_pane_side(
+                        st, _v, list(st.tracked_views.keys()))
+        _dump_a11y_once(st)
+        _refresh_soon(st)
 
     for w in walk(view):
         try:
@@ -430,13 +617,10 @@ def _connect_view_signals(st, view):
             try:
                 hid = w.connect(
                     sig,
-                    lambda *a, _w=w, _s=sig: (
-                        diag("Signal %s received (%s)" % (_s, type_name(_w))),
-                        _dump_a11y_once(st),
-                        _refresh_soon(st))[-1])
+                    lambda *a, _w=w, _s=sig: _on_view_signal(_w, _s))
             except Exception:
                 continue
-            st.view_handlers.append((w, hid))
+            handlers.append((w, hid))
             names_found.add(sig)
 
     # Never register signal handlers on ATK objects: they are often
@@ -444,6 +628,7 @@ def _connect_view_signals(st, view):
 
     diag("View connected: %s – selection signals: %s"
         % (type_name(view), ", ".join(sorted(names_found)) or "none"))
+    return handlers
 
 
 # → REF ENT-DOC-13
@@ -522,20 +707,14 @@ def _dump_a11y_once(st):
 # → REF ENT-DOC-14
 def _view_ok(self, view):
     if self.view is not view:
-        for obj, hid in self.view_handlers:
-            try:
-                if obj.handler_is_connected(hid):
-                    obj.disconnect(hid)
-            except Exception as e:
-                # Object/handler may already be torn down by Nemo.
-                dbg("previewer/_view_ok: suppressed: %s" % e)
-        self.view_handlers = []
         self.view = view
         self._a11y_dumps = 0
-        try:
-            _connect_view_signals(self, view)
-        except Exception:
-            traceback.print_exc()
+        if view not in self.tracked_views:
+            try:
+                self.tracked_views[view] = _connect_view_signals(self, view)
+            except Exception:
+                traceback.print_exc()
+                self.tracked_views[view] = []
         _dump_a11y_once(self)
         _refresh_soon(self)
         # F40: add the button later (if the toolbar was not there yet)
@@ -561,13 +740,27 @@ def _refresh(st, view=None):
                 return
         except Exception:
             pass
-        # Reuse the view already resolved by _reconcile, or check the
-        # cached live view before falling back to a full window walk.
+        # Reuse the view already resolved by _reconcile, or resolve the
+        # active view across single-pane / F3 dual-pane.
         if view is None:
             view = _live_view(st)
         if view is None:
             return
-        names, strategy = SelectionReader.read(view, st.dir_path)
+        view_dir = _resolve_dir_for_view(st, view)
+        names, resolved_dir, strategy = SelectionReader.read_with_dir(
+            view, view_dir)
+        # If vtable resolved an authoritative parent dir for a pane whose
+        # slot predated get_widget, cache it on the slot/pane too.
+        if resolved_dir and resolved_dir != view_dir:
+            slot = view_slot(view)
+            if slot is not None:
+                st.slot_dirs[slot] = resolved_dir
+            pane = view_pane(view)
+            if pane is not None:
+                st.pane_dirs[pane] = resolved_dir
+        effective_dir = resolved_dir or view_dir
+        if effective_dir:
+            st.dir_path = effective_dir
         # Diagnostics per concrete view type, not once per window:
         # Nemo may swap ListView for IconView on view switches.
         if VERBOSE_DIAG:
@@ -582,16 +775,19 @@ def _refresh(st, view=None):
                 st.none_dbg_at = now
                 dbg("Selection unreadable (view: %s)" % type_name(view))
             return
-        if names != st.last_sel:
+        # 1.28.0: key on (dir, names) so switching between two panes that
+        # hold files with the same basename still refreshes the preview.
+        sel_key = (effective_dir, tuple(names))
+        if sel_key != st.last_sel:
             if debug_log_active():
                 if len(names) > 8:
-                    dbg("Selection changed: %r … (%d total, via %s)"
-                        % (names[:5], len(names), strategy))
+                    dbg("Selection changed: %r … (%d total, via %s, dir=%s)"
+                        % (names[:5], len(names), strategy, effective_dir))
                 else:
-                    dbg("Selection changed: %r (via %s)"
-                        % (names, strategy))
-            st.last_sel = names
-            st.panel.set_selection(names, st.dir_path)
+                    dbg("Selection changed: %r (via %s, dir=%s)"
+                        % (names, strategy, effective_dir))
+            st.last_sel = sel_key
+            st.panel.set_selection(names, effective_dir)
     except Exception:
         traceback.print_exc()
 
@@ -642,13 +838,20 @@ def _on_window_destroyed(window, st):
     except Exception as e:
         dbg("previewer/_on_window_destroyed: refresh idle suppressed: %s" % e)
     try:
-        for obj, hid in st.view_handlers:
-            try:
-                if obj.handler_is_connected(hid):
-                    obj.disconnect(hid)
-            except Exception:
-                pass
+        if st._focus_hid and window.handler_is_connected(st._focus_hid):
+            window.disconnect(st._focus_hid)
+        st._focus_hid = 0
+    except Exception as e:
+        dbg("previewer/_on_window_destroyed: focus hid suppressed: %s" % e)
+    try:
+        _disconnect_handlers(st.view_handlers)
         st.view_handlers = []
+        for handlers in list(st.tracked_views.values()):
+            _disconnect_handlers(handlers)
+        st.tracked_views.clear()
+        st.slot_dirs.clear()
+        st.pane_dirs.clear()
+        st.crowbar_dirs.clear()
         st.view = None
     except Exception as e:
         dbg("previewer/_on_window_destroyed: handlers suppressed: %s" % e)
@@ -683,7 +886,22 @@ def _on_crowbar_placed(crowbar, window, uri, tries):
     if crowbar.get_parent() is None:
         tries[0] += 1
         return tries[0] < 40  # not placed yet → keep waiting
+    new_dir = _uri_to_dir(uri)
+    cb_slot, cb_pane = _register_crowbar_dir(st, crowbar, new_dir)
     view = _reconcile(st)
+    # Only reset selection when the placed crowbar belongs to the active
+    # view's slot/pane (or single-pane); background reloads in the inactive
+    # pane leave the active preview untouched.
+    if view is not None and new_dir:
+        v_slot = view_slot(view)
+        v_pane = view_pane(view)
+        same_target = (
+            len(st.tracked_views) <= 1
+            or (cb_slot is not None and v_slot is cb_slot)
+            or (cb_pane is not None and v_pane is cb_pane))
+        if same_target:
+            st.dir_path = new_dir
+            st.last_sel = None
     _refresh(st, view=view)
     return False
 
@@ -721,13 +939,22 @@ def _get_widget(self, uri, window):
         return None
     st = _get_state(window)
     new_dir = _uri_to_dir(uri)
-    if new_dir != st.dir_path:
-        st.last_sel = None
-        st.panel.set_selection([], new_dir)
-    st.dir_path = new_dir   # immediately: new folder is known
+    # In single-pane mode clear immediately on folder switch; in Dual-Pane
+    # (F3) wait for _on_crowbar_placed so we know which pane navigated.
+    if len(st.tracked_views) <= 1:
+        if new_dir != st.dir_path:
+            st.last_sel = None
+            st.panel.set_selection([], new_dir)
+        st.dir_path = new_dir
+    elif st.dir_path is None:
+        st.dir_path = new_dir
     crowbar = Gtk.Box()
     crowbar.set_size_request(-1, 0)
     crowbar.set_no_show_all(True)
+    try:
+        crowbar._previewer_dir = new_dir
+    except Exception:
+        pass
     tries = [0]
     GLib.idle_add(_on_crowbar_placed, crowbar, window, uri, tries)
     return crowbar

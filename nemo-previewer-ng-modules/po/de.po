@@ -4,7 +4,7 @@
 #
 msgid ""
 msgstr ""
-"Project-Id-Version: nemo-previewer-ng 1.27.0\n"
+"Project-Id-Version: nemo-previewer-ng 1.28.0\n"
 "Report-Msgid-Bugs-To: \n"
 "POT-Creation-Date: 2026-11-07 12:00+0000\n"
 "PO-Revision-Date: 2026-11-07 12:00+0000\n"
@@ -942,3 +942,9 @@ msgstr "Wert"
 
 msgid "XML document type declarations are blocked for security – showing source text."
 msgstr "XML-Dokumenttypdeklarationen sind aus Sicherheitsgründen blockiert – zeige Quelltext."
+
+msgid "Left pane"
+msgstr "Linke Ansicht"
+
+msgid "Right pane"
+msgstr "Rechte Ansicht"

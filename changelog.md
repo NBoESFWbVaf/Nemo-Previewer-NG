@@ -9,6 +9,18 @@ All notable changes to the Nemo Previewer are documented in this file. Format: [
 - Repo cleanup (user decision): the flat module copies in the repository root are gone – the seven `previewer_*.py` modules, `REFERENCE.md` and `po/de.po` live only in the subfolder `nemo-previewer-modules/`, as in the 1.0.0 release tree. The root keeps the entry point `previewer.py`, the docs and the pot file. The INSTALL copy steps now source the modules and the translation catalog from the subfolder (they had referenced root paths that the 1.0.0 tree no longer had). No code change, no version bump – the deployment layout is untouched.
 - Repo cleanup (user decision, follow-up): the two unused duplicate copies `previewer_render_select.py` and `previewer_render_util.py` in `nemo-previewer-modules/` are gone. They were byte-identical leftovers of the module-split era, imported by nothing (the code imports `previewer_select` and `previewer_util`); both were verified byte-identical to the current 1.19.3 modules immediately before deletion, so nothing newer was lost. The real modules are untouched. No code change, no version bump – the deployment layout is untouched.
 
+## \[1.28.0\] – 2026-12-11
+
+### Added
+
+- Dual-Pane (F3 Extra Pane / Split-View) support (`previewer.py`, `previewer_select.py`, `previewer_panel.py`, `previewer_render_media.py`):
+  - Seamless F3 split-view integration with zero reparenting of the docked preview panel: the panel stays anchored on the right of Nemo's `content_paned` whether F3 is toggled on or off, and automatically follows whichever pane is active.
+  - Multi-view tracking and active-pane detection (`find_views`, `find_active_view`, `view_pane`, `view_slot`, `is_pane_inactive`, `pane_side_for_view`): listens to all mapped `NemoView`s simultaneously and switches immediately on click, **F6**, or **Tab** via `window.connect("set-focus", ...)`, backed by Nemo's native `nemo-inactive-pane` CSS class. Clicking inside the preview panel keeps the active pane sticky.
+  - Per-slot and per-pane directory tracking (`slot_dirs`, `pane_dirs`, `crowbar_dirs`) with `NemoFileInfo.get_uri()` vtable fallback (`SelectionReader.read_with_dir`), so each pane resolves its own folder independently and switching between two folders containing identically named files (e.g. `README.md`) always refreshes the preview. Navigating inside the inactive pane no longer clears the active pane's preview.
+  - Quiet header indicator (`Left pane` / `Right pane` — German: `Linke Ansicht` / `Rechte Ansicht`) shown as a subtle `dim-label` exclusively while F3 Dual-Pane is active and completely hidden in single-pane mode.
+  - Audio Dauerplay (`_nemo_select_row`) prefers the active pane's view first so auto-advance steps through files in the active pane even when both panes show the same directory.
+  - Added German translations (`nemo-previewer-ng.pot`, `nemo-previewer-ng-modules/po/de.po`) and synchronized all modules to `1.28.0`.
+
 ## \[1.27.0\] – 2026-12-10
 
 ### Added

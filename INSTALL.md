@@ -113,14 +113,14 @@ nemo -q && nemo
 ```
 2. Check the log. Each module reports its version on load:
 ```text
-[previewer] previewer_util 1.27.0 loaded
-[previewer] previewer_select 1.27.0 loaded
-[previewer] previewer_render_media 1.27.0 loaded (...)
-[previewer] previewer_render_docs 1.27.0 loaded (...)
-[previewer] previewer_render_text 1.27.0 loaded (...)
-[previewer] previewer_toolbar 1.27.0 loaded (...)
-[previewer] previewer_panel 1.27.0 loaded (...)
-[previewer] previewer (entry) v1.27.0 ready
+[previewer] previewer_util 1.28.0 loaded
+[previewer] previewer_select 1.28.0 loaded
+[previewer] previewer_render_media 1.28.0 loaded (...)
+[previewer] previewer_render_docs 1.28.0 loaded (...)
+[previewer] previewer_render_text 1.28.0 loaded (...)
+[previewer] previewer_toolbar 1.28.0 loaded (...)
+[previewer] previewer_panel 1.28.0 loaded (...)
+[previewer] previewer (entry) v1.28.0 ready
 ```
 
    Eight lines with the same version number — anything else means an old file is still in one of the two folders.
