@@ -53,7 +53,7 @@ State per Nemo window (stored on the window object).
 - **Reason:** F40 – installs the preview on/off button in Nemo's toolbar.
 
 ```text
-F40 (user request): on/off button for the preview side panel in Nemo's toolbar, next to the view selector. The state stays synchronized: Ctrl+Alt+P and the button toggle the same panel, notify::visible pulls it along.
+F40 (user request): on/off button for the preview side panel in Nemo's toolbar, next to the view selector. The state stays synchronized: Ctrl+Alt+P and the button toggle the same panel, notify::visible pulls it along. 1.28.1: verifies parent attachment (get_parent() is not None) so a recreated Nemo toolbar receives the button again.
 ```
 
 ### ENT-DOC-3 – Docstring: \_pack\_toggle
@@ -73,7 +73,7 @@ F40: finish the button, pack it, wire it up, log it.
 - **Reason:** F40 – recursive widget-tree search for the first match.
 
 ```text
-F40: search the widget tree recursively, return the first match.
+F40: search the widget tree recursively, return the first match. 1.28.1: skips self.panel.aux_shell so the search never descends into the previewer's own widgets.
 ```
 
 ### ENT-DOC-5 – Docstring: \_pos\_after\_view\_buttons
@@ -133,7 +133,7 @@ F46 X (0.34.1, user finding): the left edge of the preview column belongs to the
 - **Reason:** Core injection – anchors the panel at the right window edge.
 
 ```text
-Anchor the panel at the right edge of the Nemo window. Technique: the direct child of the window's main box that contains the file view (the Nemo 'Pane') is wrapped into our HPaned: [ Pane | Panel ]. The panel thus sits reliably at the right edge and keeps its position across tab switches.
+Anchor the panel at the right edge of the Nemo window. Technique: the direct child of the window's main box that contains the file view (the Nemo 'Pane') is wrapped into our HPaned: [ Pane | Panel ]. The panel thus sits reliably at the right edge and keeps its position across tab switches. 1.28.0 (F3 Dual-Pane): wraps the outer content container once so toggling F3 needs no reparenting; steady-state fast-path syncs tracked views across both panes, resolves the active view via find_active_view, and updates the L/R pane indicator.
 ```
 
 ### ENT-DOC-11 – Docstring: \_detach
@@ -153,7 +153,7 @@ Detach the panel from the widget tree and restore the original structure.
 - **Reason:** Dynamically discovers and connects selection signals.
 
 ```text
-Discover and connect selection signals dynamically. Instead of guessing a fixed signal name, all void signals with 'select' in the name are connected in the view's subtree and on the AtkSelection objects – so it does not matter whether Nemo uses hyphens or underscores. Connected per widget; the handler IDs land as (object, ID) pairs in st.view_handlers.
+Discover and connect selection signals dynamically. Instead of guessing a fixed signal name, all void signals with 'select' in the name are connected in the view's subtree and on the AtkSelection objects – so it does not matter whether Nemo uses hyphens or underscores. Returns the (object, handler_id) list stored per view in st.tracked_views[view]. 1.28.0: in Dual-Pane (F3), promotes the signaling view only if it holds focus or is not marked nemo-inactive-pane.
 ```
 
 ### ENT-DOC-13 – Docstring: \_dump\_a11y\_once
@@ -173,7 +173,7 @@ Print the view's a11y tree at most twice: once after connecting (base state) and
 - **Reason:** Signal registration after successful injection.
 
 ```text
-Signal registration (self is a PanelState here via the extension below).
+Signal registration (self is a PanelState here via the extension below). 1.28.0: stores per-view handlers in self.tracked_views. 1.28.1: unconditionally ensures the Nemo toolbar toggle is installed and attached even if self.view did not change.
 ```
 
 ### ENT-DOC-15 – Docstring: \_refresh\_soon
@@ -213,7 +213,7 @@ The window is torn down (0.9.1): clear the 500 ms poll timer – otherwise it wo
 - **Reason:** Idle callback – injects the panel once the crowbar is in the tree.
 
 ```text
-Idle callback: the crowbar is in the tree now → inject the panel. 0.9.1: the folder path is NOT set from the (possibly outdated) uri anymore – _get_widget already writes st.dir_path synchronously when requesting the crowbar. Otherwise an old crowbar placed only AFTER a newer one could overwrite the current path with an OLD path.
+Idle callback: the crowbar is in the tree now → inject the panel. 0.9.1: the folder path is NOT set from the (possibly outdated) uri anymore – _get_widget already writes st.dir_path synchronously when requesting the crowbar. 1.28.0 (F3 Dual-Pane): registers the crowbar's folder per slot/pane via _register_crowbar_dir and resets selection only when the crowbar belongs to the active view's slot or pane.
 ```
 
 ### ENT-DOC-19 – Docstring: \_is\_desktop\_window
@@ -233,7 +233,127 @@ Detects desktop windows so no preview panel lands there.
 - **Reason:** LocationWidgetProvider – returns the invisible crowbar box.
 
 ```text
-LocationWidgetProvider: returns the invisible 'crowbar'.
+LocationWidgetProvider: returns the invisible 'crowbar'. In single-pane mode clears selection immediately on folder change; in Dual-Pane (1.28.0) defers clearing to _on_crowbar_placed once the target pane is known.
+```
+
+### ENT-DOC-21 – Docstring: \_on\_size\_allocate
+
+- **Module:** previewer.py
+- **Location:** `PanelState._on_size_allocate` (method)
+- **Reason:** One-shot initial HPaned divider placement once the window has a real width.
+
+```text
+Sets the initial HPaned divider position once alloc.width is large enough, clamping the panel width to the configured maximum and clearing pos_pending.
+```
+
+### ENT-DOC-22 – Docstring: \_uri\_to\_dir
+
+- **Module:** previewer.py
+- **Location:** `_uri_to_dir(uri)` (module level)
+- **Reason:** Converts a file:// URI to a local directory path.
+
+```text
+Converts a Nemo location URI via GLib.filename_from_uri into a local path, or returns None for non-local/invalid URIs.
+```
+
+### ENT-DOC-23 – Docstring: \_register\_crowbar\_dir
+
+- **Module:** previewer.py
+- **Location:** `_register_crowbar_dir(st, crowbar, dir_path)` (module level)
+- **Reason:** 1.28.0 Dual-Pane – maps each crowbar's slot and pane to its directory.
+
+```text
+Associates a placed Nemo location crowbar's enclosing slot and pane with dir_path in st.slot_dirs / st.pane_dirs and returns (slot, pane).
+```
+
+### ENT-DOC-24 – Docstring: \_resolve\_dir\_for\_view
+
+- **Module:** previewer.py
+- **Location:** `_resolve_dir_for_view(st, view)` (module level)
+- **Reason:** 1.28.0 Dual-Pane – resolves the active folder for a specific NemoView.
+
+```text
+Resolves the directory for view from st.slot_dirs, then st.pane_dirs, falling back to st.dir_path.
+```
+
+### ENT-DOC-25 – Docstring: \_update\_pane\_side
+
+- **Module:** previewer.py
+- **Location:** `_update_pane_side(st, active_view, views)` (module level)
+- **Reason:** 1.28.0 Dual-Pane – updates the panel's Left/Right pane indicator.
+
+```text
+Determines whether active_view is on the 'left' or 'right' side in Dual-Pane (None in single-pane) and updates st.panel.set_pane_indicator on change.
+```
+
+### ENT-DOC-26 – Docstring: \_disconnect\_handlers
+
+- **Module:** previewer.py
+- **Location:** `_disconnect_handlers(handlers)` (module level)
+- **Reason:** Safe signal-handler teardown helper.
+
+```text
+Disconnects each (GObject, handler_id) pair still connected, ignoring already-disposed objects.
+```
+
+### ENT-DOC-27 – Docstring: \_sync\_tracked\_views
+
+- **Module:** previewer.py
+- **Location:** `_sync_tracked_views(st, views)` (module level)
+- **Reason:** 1.28.0 Dual-Pane – keeps signal wiring aligned with all live mapped views.
+
+```text
+Disconnects handlers for vanished NemoViews and connects selection signals on newly mapped views so both panes in F3 mode stay live.
+```
+
+### ENT-DOC-28 – Docstring: \_on\_window\_focus
+
+- **Module:** previewer.py
+- **Location:** `_on_window_focus(window, focus_widget, st)` (module level)
+- **Reason:** 1.28.0 Dual-Pane – instant preview switch on pane focus change.
+
+```text
+Reacts to Gtk.Window set-focus in Dual-Pane: promotes the focused NemoView, updates the pane indicator, and triggers an immediate refresh.
+```
+
+### ENT-DOC-29 – Docstring: \_live\_view
+
+- **Module:** previewer.py
+- **Location:** `_live_view(st)` (module level)
+- **Reason:** Resolves the active mapped NemoView and syncs view tracking.
+
+```text
+Finds all mapped NemoViews, syncs st.tracked_views, resolves the active view via find_active_view, updates the pane indicator, and returns it (or None).
+```
+
+### ENT-DOC-30 – Docstring: \_refresh
+
+- **Module:** previewer.py
+- **Location:** `_refresh(st, view=None)` (module level)
+- **Reason:** Core selection-to-panel synchronization pass.
+
+```text
+Reads the current selection and resolved directory from the active view via SelectionReader.read_with_dir and updates st.panel.set_selection whenever the (dir, names) key changes.
+```
+
+### ENT-DOC-31 – Docstring: \_get\_state
+
+- **Module:** previewer.py
+- **Location:** `_get_state(window)` (module level)
+- **Reason:** Returns or lazily initializes the per-window PanelState.
+
+```text
+Fetches window._previewer_state, or creates PanelState(window), attaches destroy/focus signals and the 500 ms poll timer, and stores it on window.
+```
+
+### ENT-DOC-32 – Docstring: \_get\_name\_and\_desc
+
+- **Module:** previewer.py
+- **Location:** `_get_name_and_desc(self)` (module level, patched onto LocationWidgetProvider)
+- **Reason:** Nemo extension manager metadata hook.
+
+```text
+Returns the Nemo plugin name and translated description string in Nemo's 'name:::desc:::' format.
 ```
 
 ---
@@ -531,7 +651,7 @@ Set the selection and re-render the preview (names = file names). 0.56.0 (F2): h
 - **Reason:** Build the preview for the current path – never throw, always fall back.
 
 ```text
-Build the preview for self._path. Never throw – always fall back.
+Build the preview for self._path via _render_inner (folders, images/SVG, audio/video, PDF/Office, Markdown, EML, structured data JSON/YAML/XML/TOML since 1.27.0, e-books, packages, CSV, SQLite, fonts, vCard/ICS, plain text, generic fallback) and refresh toolbar action buttons. Never throw – always fall back.
 ```
 
 ### PAN-DOC-12 – Docstring: \_on\_content\_size\_allocate
@@ -691,7 +811,7 @@ Panel is torn down: stop playback and timers (B3). 0.65.5 (F71): the F2 pending-
 - **Reason:** Read the settings; defaults on any failure (F12).
 
 ```text
-F12 (0.12.0): read the settings from CONF_FILE. Without a file or on ANY failure the defaults apply – a broken or half-written configuration must never stop Nemo from starting. New settings dock here as get_boolean/get_string with try/except. 0.53.0 (F65): the debug_log boolean docks here like every setting; on True the panel calls set_debug_log(True) right after loading – late enough for the config, early enough for all runtime dbg lines (the module-load lines of the other modules may be missing from the log when only the toggle is on; NEMO_PREVIEWER_DEBUG=1 catches them too). 0.55.0 (F25): the integer text_line_spacing docks here with a range check (0–12, values outside are ignored). 1.12.0 (F67): the string markdown_engine docks here ("markdown-it"/"legacy", anything else keeps the default) – the Markdown preview reads it via the panel attribute (TXT-DOC-109).
+F12 (0.12.0): read the settings from CONF_FILE via GLib.KeyFile; on parse failure, back up the corrupt file (_config_backup_corrupt) and salvage valid entries via _salvage_config_ini before applying _apply_config_values and _config_normalize. On debug_log=True calls set_debug_log(True). Without a file or on any error, defaults apply safely.
 ```
 
 ### PAN-DOC-28 – Docstring: \_config\_save
@@ -701,7 +821,7 @@ F12 (0.12.0): read the settings from CONF_FILE. Without a file or on ANY failure
 - **Reason:** Write the settings immediately after every change (F12).
 
 ```text
-F12 (0.12.0): write the settings to CONF_FILE immediately (creating the directory if needed). Called after every change in the settings window – a separate save button is therefore unnecessary. 0.53.0 (F65): persists the debug_log boolean like every other setting. 0.55.0 (F25): persists the integer text_line_spacing. 1.12.0 (F67): persists the string markdown_engine ("markdown-it"/"legacy").
+F12 (0.12.0): normalize all settings via _config_normalize, serialize the [previewer] INI (GLib.KeyFile or _format_config_ini fallback), write atomically via _config_write_atomic, and reload font-size CSS via apply_font_size_css. Called immediately after every settings change.
 ```
 
 ### PAN-DOC-29 – Docstring: apply\_start\_settings
@@ -712,6 +832,16 @@ F12 (0.12.0): write the settings to CONF_FILE immediately (creating the director
 
 ```text
 F12 (0.12.0): apply the loaded configuration to the panel. Called by the entry point AFTER the show_all of the injection – otherwise a requested invisibility would be overridden immediately at startup. New start settings dock here.
+```
+
+### PAN-MAXW-0 – Docstring: \_aux\_width\_active
+
+- **Module:** previewer\_panel.py
+- **Location:** `PreviewPanel.\_aux\_width\_active` (method)
+- **Reason:** Returns the active width of an open aux column so preview-width math stays accurate.
+
+```text
+Returns the active width in pixels of the open secondary column (0 when closed) so preview-width calculations never confuse aux+preview with an expanded preview column.
 ```
 
 ### PAN-MAXW-1 – Docstring: \_apply\_max\_width (F94)
@@ -734,10 +864,10 @@ F94 (1.23.0, user wish "I want to be able to set the maximum width of the previe
 F95 (1.23.0, user wish "a left arrow on the left side of the header that sets the column to the configured maximum width on click"): the button sits pack_start LEFTMOST in the panel header (go-previous-symbolic, fallback go-previous, relief off). The handler sets the paned position so the preview column is exactly _conf_preview_max_width wide (aux column width preserved, aux_outer_hold guards the move, dbg logs the snap); with 0 (no maximum) it stays a deliberate no-op with a dbg line. F96 (1.24.0, user wish "make the two header arrows one stateful button and remove the right-hand one"): the handler now dispatches on the live state – while the column is wider than the configured width (cur > _panel_width, measured live like the 0.52.1 reset fix) it logs "panel/max_width: expanded (<cur> px) -> reset" and delegates to _on_reset_width_clicked (→ REF PAN-DOC-31); only in the collapsed state does it snap to the maximum as before.
 ```
 
-### PAN-MAXW-3 – Docstring: \_update\_max\_width\_button (F96)
+### PAN-MAXW-3 – Docstring: \_update\_maxw\_button (F96)
 
 - **Module:** previewer\_panel.py
-- **Location:** `PreviewPanel._update\_max\_width\_button` (method) and the button construction in `__init__`
+- **Location:** `PreviewPanel._update\_maxw\_button` (method) and the button construction in `__init__`
 - **Reason:** F96 – the single stateful header arrow replaces the two former arrow buttons.
 
 ```text
@@ -876,6 +1006,176 @@ _render() calls _aux_on_render() after the x-bit update: an open view with a ref
 F6 (0.46.0): files ending in .db/.sqlite/.sqlite3 (or typed as application/vnd.sqlite3) went to the sqlite renderer unconditionally. B11 (1.2.6, deploy feedback workman.db – the Workman CD player database is a plain-text keyword format, readable in any text editor): the branch now requires the real file magic first – the new module helper _is_sqlite (with _SQLITE_MAGIC, the 16-byte "SQLite format 3" header) gates the dispatch, so only actual SQLite databases render as a table; a text based .db file falls through the normal chain into the B10 sniffer (PAN-B10-1) and previews as text, exactly like .pub/.crt files. A binary .db without the magic lands in the generic preview instead of the misleading "database could not be read" hint; genuine but unreadable SQLite files keep that hint from _render_sqlite.
 ```
 
+### PAN-DOC-34 – Docstring: \_conf\_escape\_str / \_conf\_unescape\_str
+
+- **Module:** previewer\_panel.py
+- **Location:** `\_conf\_escape\_str`, `\_conf\_unescape\_str` (module level)
+- **Reason:** GLib KeyFile string escaping and unescaping for INI fallback/salvage.
+
+```text
+Escape and unescape backslash/newline/tab/leading-space sequences in GLib KeyFile format for fallback INI serialization and corrupt-config salvage recovery.
+```
+
+### PAN-DOC-35 – Docstring: \_format\_config\_ini
+
+- **Module:** previewer\_panel.py
+- **Location:** `\_format\_config\_ini` (module level)
+- **Reason:** Deterministic GLib-compatible INI serializer fallback.
+
+```text
+Serializes the [previewer] config dict deterministically into GLib-compatible INI text when GLib.KeyFile serialization is unavailable.
+```
+
+### PAN-DOC-36 – Docstring: \_salvage\_config\_ini
+
+- **Module:** previewer\_panel.py
+- **Location:** `\_salvage\_config\_ini` (module level)
+- **Reason:** Tolerant line-by-line recovery parser for damaged config files.
+
+```text
+Recovers valid key=value pairs from the [previewer] section of a partially corrupted or truncated config file so valid user settings survive.
+```
+
+### PAN-DOC-37 – Docstring: \_config\_write\_atomic
+
+- **Module:** previewer\_panel.py
+- **Location:** `\_config\_write\_atomic` (module level)
+- **Reason:** Crash-safe, symlink-safe atomic config file persistence.
+
+```text
+Writes config text via mkstemp (0o600, O_CREAT|O_EXCL), fsync, and os.replace in the target directory so config writes never corrupt or follow symlinks.
+```
+
+### PAN-DOC-38 – Docstring: \_config\_backup\_corrupt
+
+- **Module:** previewer\_panel.py
+- **Location:** `\_config\_backup\_corrupt` (module level)
+- **Reason:** Preserves broken config files in O(1) before overwriting.
+
+```text
+Renames a broken config file to a timestamped .corrupt backup alongside it without reading unbounded data into memory.
+```
+
+### PAN-DOC-39 – Docstring: \_read\_regular\_head
+
+- **Module:** previewer\_panel.py
+- **Location:** `\_read\_regular\_head` (module level)
+- **Reason:** Non-blocking, regular-file-only head reader for magic/text sniffing.
+
+```text
+Opens path with O_RDONLY|O_NONBLOCK, verifies S_ISREG via fstat, and reads up to cap bytes so FIFOs or device nodes never block the UI.
+```
+
+### PAN-DOC-40 – Docstring: set\_pane\_indicator
+
+- **Module:** previewer\_panel.py
+- **Location:** `PreviewPanel.set\_pane\_indicator` (method)
+- **Reason:** 1.28.0 Dual-Pane – shows which pane feeds the preview.
+
+```text
+Shows a subtle Left/Right pane indicator label in the panel header during F3 Dual-Pane mode and hides it in single-pane mode.
+```
+
+### PAN-DOC-41 – Docstring: \_show\_placeholder
+
+- **Module:** previewer\_panel.py
+- **Location:** `PreviewPanel.\_show\_placeholder` (method)
+- **Reason:** Renders the empty-selection placeholder state.
+
+```text
+Clears the preview area and displays a centered dim hint when no file is selected.
+```
+
+### PAN-DOC-42 – Docstring: \_text\_allows\_syntax
+
+- **Module:** previewer\_panel.py
+- **Location:** `PreviewPanel.\_text\_allows\_syntax` (static method)
+- **Reason:** Guards GtkSourceView against minified single-line bundles.
+
+```text
+Returns True when text stays within size, max-line-length, and average-line-length thresholds so GtkSourceView does not stall on minified files.
+```
+
+### PAN-DOC-43 – Docstring: \_on\_aux\_draw / \_on\_aux\_key
+
+- **Module:** previewer\_panel.py
+- **Location:** `PreviewPanel.\_on\_aux\_draw`, `PreviewPanel.\_on\_aux\_key` (methods)
+- **Reason:** Background paint and Escape-to-close handler for the aux column.
+
+```text
+_on_aux_draw paints the aux column background via _paint_background; _on_aux_key closes the aux column when Escape is pressed.
+```
+
+### PAN-DOC-44 – Docstring: \_on\_open\_clicked
+
+- **Module:** previewer\_panel.py
+- **Location:** `PreviewPanel.\_on\_open\_clicked` (method)
+- **Reason:** Opens the previewed file in its default system application.
+
+```text
+Launches self._path via Gio.AppInfo.launch_default_for_uri (with xdg-open fallback) when the header open button is clicked.
+```
+
+### PAN-DOC-45 – Docstring: \_config\_normalize
+
+- **Module:** previewer\_panel.py
+- **Location:** `PreviewPanel.\_config\_normalize` (method)
+- **Reason:** Canonical validation and clamping across all 20 config attributes.
+
+```text
+Clamps and sanitizes all panel configuration attributes to their canonical types and bounds so invalid values are never held or saved.
+```
+
+### PAN-DOC-46 – Docstring: \_apply\_config\_values
+
+- **Module:** previewer\_panel.py
+- **Location:** `PreviewPanel.\_apply\_config\_values` (method)
+- **Reason:** Shared value-extraction pass for KeyFile load and INI salvage.
+
+```text
+Reads, validates, and clamps all boolean, integer, enum, and string config settings from the provided getter callbacks.
+```
+
+### PAN-DOC-47 – Docstring: \_live\_preview\_width
+
+- **Module:** previewer\_panel.py
+- **Location:** `PreviewPanel.\_live\_preview\_width` (method)
+- **Reason:** Measures the preview column width excluding any open aux column.
+
+```text
+Returns the live allocated width of the preview column alone by subtracting the host paned position and _aux_width_active() from the total width.
+```
+
+### PAN-DOC-48 – Docstring: \_effective\_max\_width / \_effective\_base\_width
+
+- **Module:** previewer\_panel.py
+- **Location:** `PreviewPanel.\_effective\_max\_width`, `PreviewPanel.\_effective\_base\_width` (methods)
+- **Reason:** Consistent width bounds so max-width clamp and reset never conflict.
+
+```text
+_effective_max_width floors any positive max width at PANEL_MIN_WIDTH (0 = unlimited); _effective_base_width caps the configured base width by any active maximum.
+```
+
+### PAN-DOC-49 – Docstring: \_set\_preview\_width
+
+- **Module:** previewer\_panel.py
+- **Location:** `PreviewPanel.\_set\_preview\_width` (method)
+- **Reason:** Central helper to reposition the outer paned divider safely.
+
+```text
+Moves the outer host paned divider to give the preview column target_w pixels while preserving an open aux column width and minimum file-pane space.
+```
+
+### PAN-DOC-50 – Docstring: Selftest fixtures and test helpers
+
+- **Module:** previewer\_panel.py
+- **Location:** `\_st\_md\_fixture`, `\_st\_epub\_fixture`, `\_st\_mobi\_fixture`, `\_st\_font\_fixture`, `\_st\_md\_test`, `\_st\_mermaid\_fixture`, `\_st\_mermaid\_test`, `\_st\_mathjax\_fixture`, `\_st\_mathjax\_test`, `\_st\_epub\_test`, `\_st\_mobi\_test`, `\_st\_font\_test`, `\_st\_eml\_html\_test`, `\_st\_woff\_bomb\_fixture`, `\_st\_woff\_bomb\_test` (module level)
+- **Reason:** Fixture builders and assertions run by run\_selftest() (PAN-SELFTEST-1/2).
+
+```text
+In-memory fixture builders and regression/security assertions executed by run_selftest() covering Markdown, Mermaid, MathJax, EPUB, MOBI, font/WOFF1 bomb caps, and EML HTML sanitization.
+```
+
 ---
 
 ## Selection (SEL)
@@ -988,7 +1288,7 @@ File name of a raw NemoFile pointer via the NemoFileInfo interface: get_name if 
 - **Reason:** Vtable selection read, returns (names, supported).
 
 ```text
-Read the selection via NemoView.peek_selection. Returns (names, supported); supported=False means the strategy is not usable. names=[] is a valid, empty selection.
+Read the selection via NemoView.peek_selection. Returns (names, supported); supported=False means the strategy is not usable. names=[] is a valid, empty selection. 1.28.0: thin wrapper over _vtable_selection_info(view) that drops the resolved directory.
 ```
 
 ### SEL-DOC-9 – Docstring: \_nemo\_file\_name\_from\_ptr
@@ -1080,9 +1380,7 @@ Is this widget a real Nemo FILE view? IMPORTANT: NOT the sidebar trees! 'NemoPla
 - **Reason:** Only mapped views count as a fallback.
 
 ```text
-Return only a currently mapped Nemo file view.
-
-While switching folders the old view can still be in the widget tree although its GObject instance is already being torn down. Therefore no unmapped view is returned as a fallback anymore.
+Return only a currently mapped Nemo file view. 1.28.0: delegates to find_active_view(window) for single-pane and F3 Dual-Pane support.
 ```
 
 ### SEL-DOC-18 – Docstring: SelectionReader (class)
@@ -1102,11 +1400,7 @@ Reads the current selection of the Nemo view – multi-stage.
 - **Reason:** Entry point – the first non-empty result wins across all strategies.
 
 ```text
-Returns (list_of_names, strategy) or (None, None) if the selection was not readable. ALL strategies are asked and the first NON-EMPTY result wins:
-1. NemoView.peek_selection via the class vtable (primary API)
-2. Gtk.IconView/Gtk.TreeView selection
-3. ATK selection, SELECTED state and focus as fallback
-If a strategy reports [] (readable, but nothing selected), the others are still asked – a 'blind' strategy can never block the others.
+Returns (list_of_names, strategy) or (None, None) if the selection was not readable. Thin wrapper around SelectionReader.read_with_dir(view, dir_path) that drops the resolved folder path.
 ```
 
 ### SEL-DOC-20 – Docstring: \_read\_nemo\_vtable
@@ -1116,9 +1410,7 @@ If a strategy reports [] (readable, but nothing selected), the others are still 
 - **Reason:** Primary strategy with one-time exception reporting.
 
 ```text
-Selection via NemoView.peek_selection (vtable) – see module head.
-
-Returns None if the strategy is not available, otherwise the (possibly empty) name list. An empty list is a valid selection, not an error. Unexpected exceptions (which read() would otherwise swallow silently) are reported once with cause so silent failures become visible.
+Selection via NemoView.peek_selection (vtable) – see module head. Thin wrapper around _read_nemo_vtable_with_dir(view, dir_path) returning only the name list (or None if unavailable).
 ```
 
 ### SEL-DOC-21 – Docstring: \_read\_icon\_view
@@ -1171,8 +1463,8 @@ Single-click fallback: name the single focused object in the a11y tree. After a 
 Determine the file name of a marked list row.
 
 Nemo's list model (nemo-list-model.h) stores NO string in column 0 but the NemoFile object; the pixbufs follow in columns 1–7, the visible file name only sits in one of the dynamic attribute columns (12+, depending on sorting/column choice). Hence two stages:
-1. Read column 0: a PyGObject wrapper is asked via its NemoFileInfo interface methods (get_name/get_uri) – exactly this is how all Nemo Python extensions read their files. If PyGObject only yields the raw pointer (int), the ctypes route takes over (_nemo_file_name_from_ptr). The result serves as a fallback.
-2. Additionally scan ALL string columns and prefer the string that resolves to a real file in the displayed folder; otherwise the first string, and at the very end the name from stage 1.
+1. Read column 0: a PyGObject wrapper is asked via its NemoFileInfo interface methods (get_name/get_uri) – or via ctypes (_nemo_file_name_from_ptr) for raw pointers. Result is basename-sanitized (1.28.2) and kept as fallback.
+2. Scan string columns and prefer a safe single-segment basename that resolves to a real file in dir_path; otherwise fall back to stage 1.
 ```
 
 ### SEL-DOC-26 – Docstring: \_read\_tree
@@ -1183,6 +1475,126 @@ Nemo's list model (nemo-list-model.h) stores NO string in column 0 but the NemoF
 
 ```text
 GtkTreeView-based views (list, compact).
+```
+
+### SEL-DOC-27 – Docstring: \_pycapsule\_funcs
+
+- **Module:** previewer\_select.py
+- **Location:** `\_pycapsule\_funcs` (module level)
+- **Reason:** Caches CPython PyCapsule_GetName/GetPointer ctypes handles.
+
+```text
+Lazily binds and caches PyCapsule_GetName and PyCapsule_GetPointer from ctypes.pythonapi for raw GObject pointer extraction.
+```
+
+### SEL-DOC-28 – Docstring: \_uri\_parent\_dir
+
+- **Module:** previewer\_select.py
+- **Location:** `\_uri\_parent\_dir` (module level)
+- **Reason:** Extracts the local parent directory from a file:// URI.
+
+```text
+Converts a file:// URI to its local parent directory path via GLib.filename_from_uri, returning None for non-local or invalid URIs.
+```
+
+### SEL-DOC-29 – Docstring: \_iface\_file\_uri
+
+- **Module:** previewer\_select.py
+- **Location:** `\_iface\_file\_uri` (module level)
+- **Reason:** Wild-call-guarded NemoFileInfo.get_uri read for Dual-Pane dir resolution.
+
+```text
+Reads the URI string of a validated raw NemoFile pointer via NemoFileInfo.get_uri after checking the function pointer against _nemo_addr_ranges().
+```
+
+### SEL-DOC-30 – Docstring: \_vtable\_selection\_info
+
+- **Module:** previewer\_select.py
+- **Location:** `\_vtable\_selection\_info` (module level)
+- **Reason:** 1.28.0 Dual-Pane – reads both selected names and their real parent folder.
+
+```text
+Calls NemoView.peek_selection via the class vtable and returns (names, parent_dir, supported), resolving parent_dir from the first selected file's URI.
+```
+
+### SEL-DOC-31 – Docstring: \_widget\_in\_subtree
+
+- **Module:** previewer\_select.py
+- **Location:** `\_widget\_in\_subtree` (module level)
+- **Reason:** Ancestry check used to map focus widgets to their NemoView.
+
+```text
+Returns True if widget is ancestor or descends from ancestor via get_parent().
+```
+
+### SEL-DOC-32 – Docstring: view\_pane / view\_slot
+
+- **Module:** previewer\_select.py
+- **Location:** `view\_pane`, `view\_slot` (module level)
+- **Reason:** 1.28.0 Dual-Pane – walks up from a view or crowbar to its pane/slot.
+
+```text
+view_pane returns the enclosing NemoWindowPane (or None); view_slot returns the enclosing NemoWindowSlot or Gtk.Notebook tab page (or None).
+```
+
+### SEL-DOC-33 – Docstring: is\_pane\_inactive
+
+- **Module:** previewer\_select.py
+- **Location:** `is\_pane\_inactive` (module level)
+- **Reason:** 1.28.0 Dual-Pane – detects Nemo's inactive pane CSS class.
+
+```text
+Returns True if widget or its enclosing NemoWindowPane carries the GTK style class 'nemo-inactive-pane'.
+```
+
+### SEL-DOC-34 – Docstring: find\_views / find\_active\_view
+
+- **Module:** previewer\_select.py
+- **Location:** `find\_views`, `find\_active\_view` (module level)
+- **Reason:** 1.28.0 Dual-Pane – enumerates mapped views and picks the active pane.
+
+```text
+find_views collects all mapped, realized NemoView widgets in window; find_active_view picks the active one by keyboard focus, non-inactive pane class, current_view stickiness, or first view.
+```
+
+### SEL-DOC-35 – Docstring: pane\_side\_for\_view
+
+- **Module:** previewer\_select.py
+- **Location:** `pane\_side\_for\_view` (module level)
+- **Reason:** 1.28.0 Dual-Pane – determines 'left' vs 'right' pane position.
+
+```text
+Compares horizontal coordinates of mapped views in Dual-Pane (2+ views) and returns 'left' or 'right' for view, or None in single-pane mode.
+```
+
+### SEL-DOC-36 – Docstring: read\_with\_dir
+
+- **Module:** previewer\_select.py
+- **Location:** `SelectionReader.read\_with\_dir` (static method)
+- **Reason:** 1.28.0 Dual-Pane – multi-stage selection reader returning resolved dir.
+
+```text
+Queries vtable, GTK IconView/TreeView, and ATK strategies in order; returns (names, resolved_dir, source) where the first non-empty result wins.
+```
+
+### SEL-DOC-37 – Docstring: \_filter
+
+- **Module:** previewer\_select.py
+- **Location:** `SelectionReader._filter` (static method)
+- **Reason:** Sanitizes and validates candidate selection names against dir_path.
+
+```text
+Strips whitespace, rejects path separators/NUL/dot-segments (1.28.2), deduplicates, and keeps only entries existing inside dir_path.
+```
+
+### SEL-DOC-38 – Docstring: \_read\_nemo\_vtable\_with\_dir
+
+- **Module:** previewer\_select.py
+- **Location:** `SelectionReader._read\_nemo\_vtable\_with\_dir` (static method)
+- **Reason:** Wraps _vtable_selection_info with one-time crash logging and filtering.
+
+```text
+Calls _vtable_selection_info(view), logs unexpected errors once, and returns (filtered_names, vtable_dir) or (None, None) when unsupported.
 ```
 
 ---
@@ -1262,7 +1674,7 @@ Yield all widgets in the subtree, including the widget itself.
 - **Reason:** Mime type, size and mtime of a path, each with a fallback ("unknown", −1).
 
 ```text
-(mime_type, size, mtime) – all with fallbacks.
+(mime_type, size, mtime) – all with fallbacks. Uses a single os.stat() plus in-memory Gio.content_type_guess() fast-path; only extensionless, unknown, or ambiguous (.ts/.ogg) regular files perform a non-blocking 512-byte head sniff via _sniff_mime_head().
 ```
 
 ### UT-DOC-7 – Docstring: \_pixbuf\_from\_bytes
@@ -1289,10 +1701,10 @@ R4: read a ZIP member with a read cap – protection against decompression bombs
 
 - **Module:** previewer\_util.py
 - **Location:** `\_xml\_dtd\_rejected` (module level)
-- **Reason:** R10 – entity guard for all xml.etree parse sites (Billion Laughs protection).
+- **Reason:** R10/S6 – entity guard for all xml.etree parse sites (Billion Laughs protection).
 
 ```text
-R10: entity guard for all xml.etree parse sites (EPUB OPF, FB2, .contact, Office XML). xml.etree does not follow external entities, but it expands DOCTYPE declarations with internal entities without restraint – a "Billion Laughs" document occupies a multiple of the file size in memory before the preview can react. The formats shown here practically come without a DTD: if the file head (first 64 KB) contains a DOCTYPE declaration or an ENTITY definition, parsing is rejected; the caller shows its open hint instead of the content.
+R10/S6: entity guard for all xml.etree parse sites (EPUB OPF, FB2, .contact, Office XML, structured XML). Scans the XML prolog with Expat (same C parser as ElementTree) and rejects any DOCTYPE, ENTITY, or external DTD declaration across all encodings (UTF-8, UTF-16, Latin-1) regardless of comment/PI length, stopping as soon as the root element opens.
 ```
 
 ### UT-DOC-10 – Docstring: pack\_hint
@@ -1385,6 +1797,86 @@ F69 (0.62.0, user wish): two font size settings ride on CSS classes instead of p
 
 ```text
 0.65.0 (user wish "the usual handling") marked all UI literals via _(); 0.65.1 REDESIGNED the loading after the user rejected the msgfmt-only design of 0.65.0 (the language must work out of the box, nobody compiles anything) – util imports gettext and resolves ONE translation object at import time via a three-step loading chain: (1) gettext.translation("nemo-previewer", localedir=_LOCALE_DIR) tries a compiled locale/<lang>/LC_MESSAGES/nemo-previewer.mo – an optional override for power users; (2) without it, _po_translation() resolves the language via GLib.get_language_names() (first entry that maps to an existing po/<code>.po next to the modules; codes split at "." and "@", "C" skipped) and _po_read() parses that po source with a small state machine (mode 0 = outside an entry, 1 = inside msgid, 2 = inside msgstr; quoted segments concatenated, escapes unescaped by _po_unesc, the header entry with the empty msgid skipped) into _PoTranslations(gettext.NullTranslations) – its gettext() override returns the msgid itself for unknown keys; (3) if neither exists, the NullTranslations fallback keeps the English msgid – without po/de.po the UI stays English. All UI modules import the SAME _ from previewer_util (first import line "    _,"); select carries no UI strings and needs nothing. Marking rule: every user-visible literal is wrapped in _() at the call site – labels, tooltips, hints, window/dialog titles, button texts, multi-line strings as ONE wrapped literal (concatenation inside the call); NOT translated: dbg/diag lines (English in every language), CSS, config keys, MIME names, file extensions, markup fragments ("<b>%s</b>" stays, only the payload is wrapped), font and file format proper names (TrueType, OpenType (CFF)). %-formatting stays OUTSIDE the call: _("%d items selected") % n. Runtime lookups: labels that are data keys AND display labels (EXIF keys like "Camera", vCard TEL labels, _FONT_SAMPLE_TEXT) translate at DISPLAY time via _(key) – their msgids are in the pot but not inside a literal _(). Catalogs: po/nemo-previewer.pot (template) and po/de.po (German, 189 msgids, Plural-Forms nplurals=2; plural=(n != 1)); since 0.65.1 de.po ships WITH the deployment – INSTALL.md copies it to nemo-previewer-modules/po/ (a data file, no py version lock), so a German system shows the German UI right after install (see INSTALL.md "Translations"). 0.65.0 side effect: the pre-i18n German leftovers "Telefon" (vCard TEL fallback) and "DOCTYPE im OPF" became English msgids ("Phone", "DOCTYPE in the OPF"); "Telefon" is now the German msgstr of "Phone". Naming hazard: the gettext name `_` must never double as a throwaway unpack variable in a function that also calls `_()` – _deb_rows unpacked partition() into `_` and crashed at the first _() call, the separator is `sep` now (other throwaway uses, e.g. _uri_to_dir, _rpm_data, _pkginfo_fields, _tag_number_pair, _control_fields, never call _() and stay). Concatenation hazard (0.65.2 hotfix): implicit string concatenation ("a" "b" = "ab") BREAKS as soon as one part is wrapped in _() – _get_name_and_desc built ["previewer:::" "…:::"] via implicit concat, the i18n marking produced ["previewer:::" _("…") ":::"] and Python raised a SyntaxError at import (extension never loaded, live deploy 0.65.1); the rule: concatenation with _() ALWAYS explicit via +, the 0.65.2 fix is ["previewer:::" + _("…") + ":::"].
+```
+
+### UT-DOC-17 – Docstring: \_po\_fmt\_group / \_po\_fmt\_specs / \_po\_fmt\_compatible / \_po\_inner
+
+- **Module:** previewer\_util.py
+- **Location:** `\_po\_fmt\_group`, `\_po\_fmt\_specs`, `\_po\_fmt\_compatible`, `\_po\_inner` (module level)
+- **Reason:** Format-specifier safety checks and literal unquoting for .po catalogs.
+
+```text
+Validates printf-style % placeholder compatibility between msgid and msgstr so broken .po translations never raise TypeError/ValueError at runtime; _po_inner strips enclosing quotes from one .po string literal.
+```
+
+### UT-DOC-18 – Docstring: clamp\_config\_int / parse\_config\_bool / sanitize\_config\_enum
+
+- **Module:** previewer\_util.py
+- **Location:** `clamp\_config\_int`, `parse\_config\_bool`, `sanitize\_config\_enum` (module level)
+- **Reason:** Strict type/bounds parsers for configuration values.
+
+```text
+Strictly parse and clamp integer, boolean, and enum config settings against CONF_INT_BOUNDS / CONF_ENUMS, rejecting bools-as-ints, NaN/Inf, and unknown values.
+```
+
+### UT-DOC-19 – Docstring: sanitize\_font\_sample\_text / sanitize\_archive\_dir
+
+- **Module:** previewer\_util.py
+- **Location:** `sanitize\_font\_sample\_text`, `sanitize\_archive\_dir` (module level)
+- **Reason:** String sanitizers for user-configurable text and folder paths.
+
+```text
+sanitize_font_sample_text strips control chars, flattens line breaks, and caps length for Cairo waterfall safety; sanitize_archive_dir accepts only bounded absolute paths without control chars.
+```
+
+### UT-DOC-20 – Docstring: type\_name / human\_size / format\_seconds
+
+- **Module:** previewer\_util.py
+- **Location:** `type\_name`, `human\_size`, `format\_seconds` (module level)
+- **Reason:** Small formatting and GType-inspection utilities shared across modules.
+
+```text
+type_name returns a widget's GType name safely; human_size formats byte counts via GLib.format_size; format_seconds formats durations as M:SS.
+```
+
+### UT-DOC-21 – Docstring: \_sniff\_mime\_head
+
+- **Module:** previewer\_util.py
+- **Location:** `\_sniff\_mime\_head` (module level)
+- **Reason:** Non-blocking 512-byte regular-file MIME sniffer used by query_file_info.
+
+```text
+Opens a regular file non-blockingly, reads up to 512 bytes, and passes the head directly to Gio.content_type_guess() without blocking on FIFOs or slow mounts.
+```
+
+### UT-DOC-22 – Docstring: scan\_folder\_bounded
+
+- **Module:** previewer\_util.py
+- **Location:** `scan\_folder\_bounded` (module level)
+- **Reason:** Bounded directory scanner preventing UI stalls on huge folders.
+
+```text
+Scans a directory under strict entry-count and wall-clock time budgets, sorting folders before files and capping displayed rows and per-file stat work.
+```
+
+### UT-DOC-23 – Docstring: read\_text\_bounded
+
+- **Module:** previewer\_util.py
+- **Location:** `read\_text\_bounded` (module level)
+- **Reason:** TOCTOU-free non-blocking bounded text reader.
+
+```text
+Reads a regular file non-blockingly up to max_bytes and max_lines with optional per-line truncation against minified single-line files, returning (text, truncated).
+```
+
+### UT-DOC-24 – Docstring: \_XmlDtdFound / \_XmlPrologDone (classes)
+
+- **Module:** previewer\_util.py
+- **Location:** `\_XmlDtdFound`, `\_XmlPrologDone` (classes)
+- **Reason:** Internal control-flow exceptions for Expat XML prolog scanning.
+
+```text
+Sentinel exceptions raised by _xml_dtd_rejected's Expat callbacks to abort parsing immediately on a DTD/ENTITY hit or as soon as the root element starts.
 ```
 
 ---
@@ -1578,7 +2070,7 @@ F92 (1.21.0, user wish): the changed handler of the "Dark mode for documents" co
 - **Reason:** F94 – the "Maximum preview width (px)" spin in Settings → General.
 
 ```text
-F94 (1.23.0, user wish): the spin binds preview_max_width (0-8000 px, default 0 = no limit, step 10); the changed handler clamps the value, persists immediately via _config_save() and clamps the live column right away via _apply_max_width(). The tooltip explains the 0-means-unlimited rule and the header arrow button (→ REF PAN-MAXW-2). 1.24.0 (F96): the handler also refreshes the stateful header arrow via _update_maxw_button after the clamp.
+F94 (1.23.0, user wish): the spin binds preview_max_width (0-8000 px, default 0 = no limit, step 10). Clamps the value and stages it behind a 350 ms quiet timer (_on_max_width_quiet) so typing multi-digit values never triggers mid-input clamping or config-write storms; once quiet, persists via _config_save(), clamps via _apply_max_width(), and refreshes _update_maxw_button().
 ```
 
 ### TB-DOC-14 – Docstring: \_rerender\_docs
@@ -1642,7 +2134,7 @@ F69 (0.62.0): "Preview font size (px)" (Text files frame) scales the text previe
 - **Reason:** F74 – the candidate check decides which files get the x-bit button (user decision: shebang scripts and ELF binaries only).
 
 ```text
-F74 (0.66.0): the x-bit button only makes sense for files the kernel can execute, so the candidate check reads the FIRST FOUR BYTES of the file: ELF magic (\x7fELF) marks a binary, a leading shebang (#!) marks a script (shell, Python, Perl … – regardless of the file extension). Everything else – configs, data files, images – never sees the button. The read is capped at 4 bytes, unreadable files and non-files return False (button hidden).
+F74 (0.66.0): the x-bit button only makes sense for files the kernel can execute, so the candidate check tests the first four bytes for ELF magic (\x7fELF) or a leading shebang (#!). Delegates to _xbit_probe(path), which opens non-blockingly with O_NOFOLLOW + fstat S_ISREG and skips known non-executable extensions without touching disk.
 ```
 
 ---
@@ -1651,10 +2143,10 @@ F74 (0.66.0): the x-bit button only makes sense for files the kernel can execute
 
 - **Module:** previewer\_toolbar.py
 - **Location:** `PreviewToolbarMixin.\_on\_xbit\_clicked` (method)
-- **Reason:** F74 – full toggle of the owner execute bit; chmod errors stay dbg lines.
+- **Reason:** F74 – toggles execute bits safely via fchmod; errors stay dbg lines.
 
 ```text
-F74 (0.66.0): full toggle of the OWNER execute bit only (u+x / u-x, user decision): the handler works on stat.S_IMODE, sets S_IXUSR or clears it and leaves group/other permission bits untouched. A failing chmod (read-only file system, foreign owner) stays a dbg line. The dbg success line names the file and the direction ("owner x-bit set"/"owner x-bit removed"), so a deploy test can prove BOTH directions in the log; _update_xbit_button refreshes state, tooltip and style right after the toggle. 0.66.2 (deploy feedback): the toggle now touches ALL THREE execute bits (u/g/o, mask 0o111) – a file that stayed executable through group or other (e. g. copied as 0755) looked like the button did nothing, and a bit set elsewhere could not be removed; the dbg lines say "x-bits set/removed (u/g/o)".
+F74 (0.66.0/0.66.2/1.28.2 S8): opens self._path with O_RDONLY|O_NONBLOCK|O_NOFOLLOW, verifies S_ISREG via fstat, and updates permissions via os.fchmod so symlinks are never followed. Clears all execute bits (0o111) when any are set; otherwise grants only read-masked execute bits via _xbit_add_mask(mode) so private files stay private. Refreshes _update_xbit_button() afterwards; failures stay dbg lines.
 ```
 
 ---
@@ -1735,11 +2227,11 @@ F77 (1.4.0, user wish "print button for office documents, print dialog, print th
 ### TB-ARCHIVE-1 – Archive button (F81)
 
 - **Module:** previewer\_toolbar.py
-- **Location:** `PreviewToolbarMixin._btn\_archive` (built in \_build\_toolbar, packed next to the print button), `._archive\_icon\_name`, `._on\_archive\_clicked`, `._archive\_target\_path`, `._update\_archive\_button`
+- **Location:** `PreviewToolbarMixin._btn\_archive` (built in \_build\_toolbar, packed next to the print button), `._archive\_icon\_name`, `._on\_archive\_clicked`, `._archive\_target\_path`, `._archive\_move\_safe`, `._update\_archive\_button`
 - **Reason:** F81 – user wish for an archive button that moves the previewed file to a configurable folder (e.g. a Paperless "consume" directory).
 
 ```text
-F81 (1.10.0, user wish "archive button; settings let the user pick a directory bspw. Paperless/consume; on click the marked file moves to the configured archive folder; the button appears for all Office, PDF, EML and Markdown files"): an archive button (tooltip "Move file to archive folder") sits next to the print button, packed with no_show_all like it. The icon comes from _archive_icon_name (1.10.1, user wish "use archive-insert or add-files-to-archive, or a standard symbol; no colored icon, must exist in Mint themes"): it prefers archive-insert-symbolic or add-files-to-archive-symbolic when the theme ships one of them (both are File-Roller app-specific names, not part of the freedesktop spec) and falls back to the standard symbolic list-add-symbolic; the candidates are checked per Gtk.IconTheme.has_icon, which only matches real symbolic names – so the icon stays monochrome and always exists. _ARCHIVE_EXTS (module constant) is _OFFICE_EXTS plus .pdf, .eml, .md and .markdown. _update_archive_button shows it for a SINGLE file (len(_names) == 1) whose extension is in _ARCHIVE_EXTS – independent of whether a folder is configured; the refresh points are the same as the print button's (after every render and on empty selection, both in the panel). _on_archive_clicked reads the folder from _conf_archive_dir (panel config, key previewer/archive_dir): without a configured, existing folder it opens the settings instead of moving. With a folder it computes the destination via _archive_target_path – never overwriting: an existing file gets a numeric suffix (name-2.ext, name-3.ext, ...) – then moves the file with shutil.move and clears the preview via set_selection([], None); Nemo drops the row on its own through its file monitor. Failures stay dbg lines and show the hint "Move to archive folder failed." in the preview.
+F81 (1.10.0, user wish "archive button; settings let the user pick a directory bspw. Paperless/consume; on click the marked file moves to the configured archive folder; the button appears for all Office, PDF, EML and Markdown files"): an archive button (tooltip "Move file to archive folder") sits next to the print button, packed with no_show_all like it. The icon comes from _archive_icon_name (1.10.1, user wish "use archive-insert or add-files-to-archive, or a standard symbol; no colored icon, must exist in Mint themes"): it prefers archive-insert-symbolic or add-files-to-archive-symbolic when the theme ships one of them (both are File-Roller app-specific names, not part of the freedesktop spec) and falls back to the standard symbolic list-add-symbolic; the candidates are checked per Gtk.IconTheme.has_icon, which only matches real symbolic names – so the icon stays monochrome and always exists. _ARCHIVE_EXTS (module constant) is _OFFICE_EXTS plus .pdf, .eml, .md and .markdown. _update_archive_button shows it for a SINGLE file (len(_names) == 1) whose extension is in _ARCHIVE_EXTS – independent of whether a folder is configured; the refresh points are the same as the print button's (after every render and on empty selection, both in the panel). _on_archive_clicked reads the folder from _conf_archive_dir (panel config, key previewer/archive_dir): without a configured, existing folder it opens the settings instead of moving. With a folder it computes a non-colliding destination via _archive_target_path (lexists + numeric suffix name-2.ext, …), moves the file atomically and symlink-safely via _archive_move_safe (1.28.2 S4: os.link+os.unlink or O_CREAT|O_EXCL|O_NOFOLLOW EXDEV copy instead of shutil.move), and clears the preview via set_selection([], None). Failures stay dbg lines and show the hint "Move to archive folder failed." in the preview.
 ```
 
 ### TB-ARCHIVE-2 – Docstring: \_settings\_frame\_archive
@@ -1750,6 +2242,66 @@ F81 (1.10.0, user wish "archive button; settings let the user pick a directory b
 
 ```text
 Section "Archive" (F81, 1.10.0): a folder chooser (Gtk.FileChooserButton, SELECT_FOLDER) bound to _conf_archive_dir – it shows the current folder when that path exists and saves immediately via _on_archive_dir_set (file-set signal); the config key is previewer/archive_dir. Since 1.20.0 the frame carries no border width of its own – the 8 px padding sits on the inner box (→ REF TB-FRAME-1), so the section aligns flush with the other sections.
+```
+
+### TB-DOC-26 – Docstring: \_on\_show\_at\_start\_toggled
+
+- **Module:** previewer\_toolbar.py
+- **Location:** `PreviewToolbarMixin.\_on\_show\_at\_start\_toggled` (method)
+- **Reason:** Persists the "Show preview at start" setting immediately.
+
+```text
+Stores the checkbox state in _conf_show_at_start and saves via _config_save().
+```
+
+### TB-DOC-27 – Docstring: \_on\_aux\_width\_changed
+
+- **Module:** previewer\_toolbar.py
+- **Location:** `PreviewToolbarMixin.\_on\_aux\_width\_changed` (method)
+- **Reason:** F90 – persists the default secondary column width.
+
+```text
+Clamps and persists _conf_aux_width via _config_save(); applies on the next open of the aux column while manual divider drags remain valid for the session.
+```
+
+### TB-DOC-28 – Docstring: \_on\_max\_width\_quiet
+
+- **Module:** previewer\_toolbar.py
+- **Location:** `PreviewToolbarMixin.\_on\_max\_width\_quiet` (method)
+- **Reason:** Debounced commit callback for _on_max_width_changed.
+
+```text
+Commits the staged _pending_max_width after 350 ms of spin inactivity, saves config, clamps the column via _apply_max_width(), and refreshes _update_maxw_button().
+```
+
+### TB-DOC-29 – Docstring: \_on\_toggle\_accel
+
+- **Module:** previewer\_toolbar.py
+- **Location:** `PreviewToolbarMixin.\_on\_toggle\_accel` (method)
+- **Reason:** Ctrl+Alt+P keyboard shortcut handler toggling the preview shell.
+
+```text
+Shows or hides the entire preview shell (_aux_shell, including any open aux column) when the Ctrl+Alt+P accelerator fires.
+```
+
+### TB-DOC-30 – Docstring: \_xbit\_probe / \_xbit\_add\_mask
+
+- **Module:** previewer\_toolbar.py
+- **Location:** `PreviewToolbarMixin.\_xbit\_probe`, `PreviewToolbarMixin.\_xbit\_add\_mask` (methods)
+- **Reason:** Non-blocking executable probe and read-masked permission helper (S8).
+
+```text
+_xbit_probe(path) performs one non-blocking O_NOFOLLOW open + fstat + 4-byte read returning (is_candidate, is_executable); _xbit_add_mask(mode) derives execute bits only where corresponding read bits are set (fallback 0o100).
+```
+
+### TB-DOC-31 – Docstring: \_archive\_move\_safe
+
+- **Module:** previewer\_toolbar.py
+- **Location:** `PreviewToolbarMixin.\_archive\_move\_safe` (method)
+- **Reason:** 1.28.2 S4 – atomic, symlink-safe file move for the archive button.
+
+```text
+Moves a regular file or symlink to target_dir without overwriting existing entries or following symlinks at the destination (atomic os.link+os.unlink with O_CREAT|O_EXCL|O_NOFOLLOW EXDEV copy fallback).
 ```
 
 ---
@@ -2037,7 +2589,7 @@ Mixin: renderers for image (including EXIF), SVG, audio and video.
 - **Reason:** F38 60/40 column split for image previews.
 
 ```text
-F38 (user wish): for image previews the column is split into a 60 % area for the image (centered vertically and horizontally) and a 40 % area for the image information; between the two a separator. The height of the image area is kept live at 60 % of the column height.
+F38 (user wish): for image previews the column is split into a 60 % area for the image (centered vertically and horizontally) and a 40 % area for the image information; between the two a separator. The height of the image area is kept live at 60 % of the column height. 1.25.0: optional controls parameter packs the interactive zoom/rotate/flip bar directly below the image scroll container.
 ```
 
 ### MED-DOC-18 – Docstring: \_image\_split\_sync
@@ -2067,7 +2619,7 @@ K3 (2026-10-30): render SVG over the Cairo route (render_document) DPI-like at t
 - **Reason:** SVG preview via librsvg with K3 Cairo route and old-path fallback.
 
 ```text
-SVG preview via librsvg: GdkPixbuf cannot load SVG. K3 (2026-10-30): prefers the Cairo route (_rsvg_cairo_pb – DPI-like at panel width, render_document instead of the deprecated get_pixbuf()); if it fails (no pycairo, old librsvg, no intrinsic size), the old path takes over. The dimensions label shows the INTRINSIC size.
+SVG preview via librsvg: GdkPixbuf cannot load SVG. K3 (2026-10-30): prefers the Cairo route (_rsvg_cairo_pb – DPI-like at panel width, render_document instead of the deprecated get_pixbuf()); if it fails (no pycairo, old librsvg, no intrinsic size), the old path takes over. The dimensions label shows the INTRINSIC size. 1.25.0: attaches interactive zoom/pan/rotate/flip controls via _attach_image_controls (passing the Rsvg handle for crisp vector zoom).
 ```
 
 ### MED-DOC-21 – Docstring: \_render\_image
@@ -2087,7 +2639,7 @@ R9 (0.10.2) with field fix (0.10.3): large images (typically 20 MB JPEGs with 50
 - **Reason:** R9 return of the worker bytes into the GTK thread.
 
 ```text
-R9 return (0.10.3/0.10.4): decode the bytes read in the worker HERE in the GTK thread (same discipline as the media covers in _media_probe_done – Gdk objects are only created in the GTK thread). Decode cap target_w; if the selection has moved on, the result is silently discarded. If decoding fails, the synchronous at_scale fallback takes over (it caps the decoding internally and is therefore also bomb-proof); only when that fails too does the generic error hint appear. 0.10.4: all widgets packed here sit AFTER the show_all() of the render pass – exactly as in _media_probe_done, the callback therefore needs its OWN show_all, otherwise the preview stays invisible (the field cause of the B7 regression, overlooked in 0.10.2/0.10.3).
+R9 return (0.10.3/0.10.4): decode the bytes read in the worker HERE in the GTK thread (same discipline as the media covers in _media_probe_done – Gdk objects are only created in the GTK thread). Guarded by panel destroy, path, and _image_gen generation checks; falls back to at_scale on decode failure, attaches 1.25.0 interactive zoom/rotate/flip controls via _attach_image_controls, packs EXIF/XMP metadata, and runs show_all().
 ```
 
 ### MED-DOC-23 – Docstring: \_render\_audio
@@ -2302,14 +2854,14 @@ F62 (user wish 2026-11-04): the "more" button below the video info table opens t
 0.51.0 (with F62): the window-and-worker logic that _on_exif_more (MED-DOC-41) and _on_id3_more (MED-DOC-42) carried as identical twins since 0.50.1 became ONE generic handler for all three media kinds: it builds the shared _tags_table_window with the given title, a worker thread fetches _exiftool_tag_rows(path) (R9: no Gdk in the worker), apply clears the "collecting" placeholder row and fills the store, an empty result falls back to an "Info:"/"no tags found" row. The three callers are one-line delegates that only pass their title: "EXIF details", "Audio tags", "Video tags". Window design, grid lines, padding, colons and the 500-row cap stay as documented in MED-DOC-41/42. 0.51.1 (user wishes): the design adds a vertical separator between the columns (grid lines BOTH), bold tag names and italic values (→ MED-DOC-41 carries the design note). 0.51.2 (user wish): ONE window only – class attributes _tags_win/_tags_store/_tags_gen hold the per-panel state; while the window is open, a "more" click on another file updates title, clears the store, shows the "collecting" placeholder and presents the SAME window (no second window); a generation counter (_tags_gen) drops results of outdated workers, so fast clicking never mixes rows of two files; after "destroy" the next click builds a fresh window (→ REF MED-DOC-45). 0.51.3 (user wishes): the window is kept ABOVE the file window via set_transient_for(self._content.get_toplevel()) – transient windows never sink behind their parent; manual "more" clicks focus the window (present), the automatic follow-up (→ REF MED-DOC-46) never steals focus. 1.2.0 (F66 part 2): the popup window is gone - _on_tags_more builds the _tags_table_widget and hands it to _open_aux("tags", title, view, refresh=_tags_aux_refresh, trigger=button): the SAME key collapses the column again, another key swaps the view (the settings). State: _tags_title/_tags_store/_tags_gen; _clear_content resets _tags_title per render, so a non-media selection makes the refresh return None and the column collapses (→ REF PAN-AUX-3) - the window era kept the last file's tags instead. The exiftool worker lives in _tags_aux_fill (→ REF MED-DOC-48).
 ```
 
-### MED-DOC-46 – Docstring: \_tags\_win\_follow
+### MED-DOC-46 – Docstring: \_tags\_aux\_follow
 
 - **Module:** previewer\_render\_media.py
-- **Location:** `MediaRendererMixin.\_tags\_win\_follow` (method)
-- **Reason:** Auto-refresh of the open "more" window on media selection changes.
+- **Location:** `MediaRendererMixin.\_tags\_aux\_follow` (method)
+- **Reason:** Records the media kind title so the aux render hook refreshes an open tags column (F66 part 2; formerly `_tags_win_follow`).
 
 ```text
-0.51.3 (user wishes 2026-11-04): while the "more" window is open, selecting another media file refreshes it AUTOMATICALLY – no second click on the button. The three render entry points call it first with their kind title: _render_image → "EXIF details", _render_audio → "Audio tags", _render_video → "Video tags". No-op while the window is closed. The call routes into _on_tags_more(title, present=False) (→ REF MED-DOC-44): title and store update, but the focus stays with the file window. Non-media selections (folders, documents, text) leave the window untouched – it keeps the last media file's tags until another media file is selected or the window is closed. 1.2.0 (F66 part 2): the follow reduces to RECORDING the kind title (self._tags_title = title) - the render hook _aux_on_render does the rebuild via the refresh callback (→ REF MED-DOC-45); no focus handling anymore, a column cannot steal focus. Non-media selections close the tags column now (the window kept the last file's tags).
+1.2.0 (F66 part 2, renamed from _tags_win_follow): records self._tags_title = title from _render_image ("EXIF details"), _render_audio ("Audio tags"), and _render_video ("Video tags") so the panel's _aux_on_render hook refreshes an open tags column via _tags_aux_refresh (→ REF MED-DOC-45) and collapses it on non-media selections.
 ```
 
 ### MED-DOC-45 – Docstring: \_tags\_aux\_refresh
@@ -2380,6 +2932,86 @@ F79 (1.6.0, user wish "Dauerplay button left of the play button: while active, c
 
 ```text
 1.11.0 (F82): the three identical button blocks (photo EXIF, audio, video) share one builder - _more_button(handler) creates the button (halign START, margins 10 top/start as before) and connects the clicked handler. The label mirrors the aux column state: while the tags view is open (self._aux_key == "tags") the button reads "less" with the tooltip "Hide the second column", otherwise "more" with "Show all details in a second column" (three new msgids). A button built while the view is open (refresh rebuild after a file change) registers itself as the panel's aux trigger (self._aux_trigger = btn), so a later close flips the DISPLAYED button instead of a stale one from the last open (→ REF PAN-AUX-4).
+```
+
+### MED-DOC-50 – Docstring: \_exif\_iter\_bases
+
+- **Module:** previewer\_render\_media.py
+- **Location:** `\_exif\_iter\_bases` (module level)
+- **Reason:** Lazy two-phase EXIF TIFF-base candidate generator (P5).
+
+```text
+Yields (base_offset, check_42) EXIF candidates lazily: checks offset 0 first (TIFF/RAW), then scans the first 256 KB before falling back to the rest of the buffer.
+```
+
+### MED-DOC-51 – Docstring: EXIF field extractors
+
+- **Module:** previewer\_render\_media.py
+- **Location:** `\_exif\_date`, `\_exif\_exposure`, `\_exif\_aperture`, `\_exif\_focal`, `\_exif\_iso\_size`, `\_exif\_place` (module level)
+- **Reason:** Per-field EXIF formatters called by _exif_parse_at (F36).
+
+```text
+Format individual EXIF groups into the output dict: capture date, exposure time (direct or APEX), aperture (FNumber or APEX), focal length (+ 35 mm eq.), ISO/image size, and GPS coordinates.
+```
+
+### MED-DOC-52 – Docstring: \_exiftool\_kill\_reap
+
+- **Module:** previewer\_render\_media.py
+- **Location:** `\_exiftool\_kill\_reap` (module level)
+- **Reason:** Force-kills and reaps a timed-out or cancelled exiftool process group.
+
+```text
+Sends SIGKILL to the exiftool process group and waits briefly to reap the child without leaking zombies.
+```
+
+### MED-DOC-53 – Docstring: Image zoom & transform pure helpers (1.25.0)
+
+- **Module:** previewer\_render\_media.py
+- **Location:** `\_img\_zoom\_clamp`, `\_img\_zoom\_next\_step`, `\_xform\_compose\_rotate`, `\_xform\_compose\_flip`, `\_apply\_pixbuf\_xform`, `\_rsvg\_render\_size` (module level)
+- **Reason:** 1.25.0 – pure math/rendering helpers for image zoom, lossless rotation/flip, and crisp SVG re-rendering.
+
+```text
+Clamp zoom levels and step through preset zoom stops; compose viewer-space ±90° rotations and horizontal flips onto canonical T(rot, flip_h) transforms; apply transforms losslessly to GdkPixbufs; and render Rsvg handles to exact pixel dimensions via Cairo.
+```
+
+### MED-DOC-54 – Docstring: Image zoom/rotate/flip bar and state helpers (1.25.0)
+
+- **Module:** previewer\_render\_media.py
+- **Location:** `MediaRendererMixin.\_make\_img\_tool\_btn`, `.\_attach\_image\_controls`, `.\_img\_current\_zoom`, `.\_img\_set\_cursor`, `.\_img\_is\_pannable`, `.\_img\_update\_bar` (methods)
+- **Reason:** 1.25.0 – builds the interactive image toolbar and keeps zoom label/cursor state synchronized.
+
+```text
+Builds the compact zoom/fit/rotate/flip toolbar (_attach_image_controls, _make_img_tool_btn), wraps the image in an EventBox for wheel/drag handling, computes current zoom ratio, updates grab cursors when pannable, and refreshes button sensitivity and percentage readout.
+```
+
+### MED-DOC-55 – Docstring: Image zoom hi-res upgrade and scroll anchor (1.25.0)
+
+- **Module:** previewer\_render\_media.py
+- **Location:** `MediaRendererMixin.\_img\_maybe\_upgrade\_hires`, `.\_img\_hires\_done`, `.\_img\_restore\_scroll\_anchor` (methods)
+- **Reason:** 1.25.0 – upgrades zoomed raster images asynchronously and preserves focal point during zoom.
+
+```text
+Loads a higher-resolution decode in a background worker when zooming past the initial capped pixbuf (_img_maybe_upgrade_hires / _img_hires_done, generation-guarded), and restores scroll adjustments around the pointer anchor (_img_restore_scroll_anchor).
+```
+
+### MED-DOC-56 – Docstring: Image zoom/rotate/flip actions and pointer handlers (1.25.0)
+
+- **Module:** previewer\_render\_media.py
+- **Location:** `MediaRendererMixin.\_img\_set\_zoom`, `.\_img\_zoom\_step`, `.\_img\_rotate`, `.\_img\_flip\_h`, `.\_img\_event\_anchor`, `.\_on\_img\_scroll`, `.\_on\_img\_btn\_press`, `.\_on\_img\_motion`, `.\_on\_img\_btn\_release` (methods)
+- **Reason:** 1.25.0 – interactive zoom (buttons & Ctrl+wheel), rotation, horizontal flip, and drag-to-pan handlers.
+
+```text
+Apply zoom levels or steps around an anchor point, rotate ±90° or flip horizontally (preserving zoom/fit), translate pointer events into scroll anchors, and handle Ctrl+scroll zoom, double-click fit/100% toggle, and left-drag panning.
+```
+
+### MED-DOC-57 – Docstring: Player UI & teardown helpers
+
+- **Module:** previewer\_render\_media.py
+- **Location:** `MediaRendererMixin.\_set\_play\_icon`, `.\_scale\_pixbuf`, `.\_on\_seek`, `.\_on\_seek\_press`, `.\_on\_seek\_release`, `.\_destroy\_playbin` (methods)
+- **Reason:** Media player icon mutation, pixbuf fitting, seek slider callbacks, and GStreamer teardown.
+
+```text
+_set_play_icon mutates the persistent play/pause Gtk.Image in place (avoids B36); _scale_pixbuf fits a pixbuf within max_w×max_h; _on_seek/_on_seek_press/_on_seek_release drive playbin seeking without fighting the progress timer; _destroy_playbin disconnects bus signals and releases playbin on panel destroy.
 ```
 
 ---
@@ -2500,30 +3132,30 @@ F12 part 3 (0.27.0): effective cap for the document preview – 0 means unlimite
 
 - **Module:** previewer\_render\_docs.py
 - **Location:** `DocsRendererMixin._render\_pdf` (method)
-- **Reason:** Scrollable PDF preview with F14 page indicator and R2 idle feed.
+- **Reason:** Scrollable PDF preview with F14 page indicator, page jump, text selection, and R2 idle feed.
 
 ```text
-PDF preview scrollable: all pages (up to the configured cap, otherwise all) are stacked vertically in a scrollable area. Each page is rendered at double panel width and – as with the image preview – only re-scaled on width changes, not re-rendered. F14: a subtle label "Page X of Y" above the area follows the page at the top edge of the viewport while scrolling – since 0.27.0 ALWAYS, one-page documents also show "Page 1 of 1" (user request). R2: page 1 is rendered synchronously right away, the remaining pages are fed piecewise in a GLib idle – the panel appears instantly even for large/scanned PDFs, the UI does not freeze.
+PDF preview scrollable: all pages (up to the configured cap, otherwise all) are stacked vertically as Gtk.DrawingArea widgets inside a scrollable area. Page 1 renders synchronously and remaining pages feed piecewise in GLib idle (R2). Header shows a clickable "Page X of Y" jump button (1.26.0), prev/next navigation, and a copy button; pages support native on-page Poppler drag/double/triple-click text selection and context menu (1.26.1).
 ```
 
 ### DOC-DOC-8 – Docstring: \_pdf\_idle\_step
 
 - **Module:** previewer\_render\_docs.py
 - **Location:** `DocsRendererMixin._pdf\_idle\_step` (method)
-- **Reason:** R2 – one more PDF page per idle cycle, generation-guarded.
+- **Reason:** R2 – incremental PDF page rendering in idle, generation-guarded.
 
 ```text
-R2: render one more PDF page in the idle (UI stays responsive). The index is carried in the call, not derived from len(self._pdf_src) – otherwise a render error could become an endless loop. Returns False: do not repeat automatically, the follow-up is scheduled explicitly each time.
+R2: renders remaining PDF pages in GLib idle (UI stays responsive), carrying the index explicitly and guarding against panel destroy or stale _pdf_gen. 1.26.0: renders up to 3 pages per tick while catching up to a pending direct page jump (_pdf_pending_jump). Returns False after scheduling the next step.
 ```
 
 ### DOC-DOC-9 – Docstring: \_on\_pdf\_scrolled
 
 - **Module:** previewer\_render\_docs.py
 - **Location:** `DocsRendererMixin._on\_pdf\_scrolled` (method)
-- **Reason:** F14 – page indicator follows the viewport while scrolling.
+- **Reason:** F14/P4 – updates page indicator and scales newly visible pages while scrolling.
 
 ```text
-F14: update the page indicator while scrolling. Current is the page whose bottom edge crosses the top edge of the viewport – the page you are on. The coordinates of the page images are box coordinates and thus directly comparable with the scrollbar value.
+F14/P4: queries _pdf_visible_range(adj) once to determine the current page and visible slice, refreshes the header via _pdf_update_nav(), and lazily scales visible pages that were not yet fitted to the current panel width.
 ```
 
 ### DOC-DOC-10 – Docstring: \_pdf\_scale\_one
@@ -2613,7 +3245,7 @@ Remember a failed conversion (B4: capped at 256 paths, the set then resets – r
 - **Reason:** One background LibreOffice conversion at a time, safe fallback.
 
 ```text
-Start the LibreOffice conversion in the background. 0.65.7 (deploy feedback, Mint 22.3 VM): the child's stdout/stderr go to DEVNULL (SpawnFlags STDOUT_TO_DEV_NULL | STDERR_TO_DEV_NULL) – the benign javaldx warning and load errors no longer leak into Nemo's terminal; a dbg hint in the failure path of _office_job_done points at the LibreOffice component packages (libreoffice-core alone ships no document filters, headless conversion then fails with "Error: source file could not be loaded").
+Start the LibreOffice conversion in the background via _spawn_soffice_job() (one active job at a time, skipping paths in _office_failed). Child stdout/stderr go to DEVNULL and conversion completion routes to _office_job_done().
 ```
 
 ### DOC-DOC-19 – Docstring: \_office\_job\_done
@@ -2674,6 +3306,86 @@ F92 (1.21.0, user wish): downsamples the pixbuf to at most 32x32 (scale_simple, 
 
 ```text
 F77 (1.4.0, user wish): _print_document(path) uses the fresh office-cache PDF when present (_office_cached_pdf, DOC-DOC-16) and opens the print dialog right away; otherwise it starts ONE background conversion of its own (GLib.spawn_async soffice --headless --convert-to pdf, child_watch_add) with the state flag _print_job (panel init) and guards against parallel work: a running preview conversion (_office_job) or another print job just logs and returns – two soffice instances share the user profile. The button dims during the conversion. _print_job_done restores the button, cleans up, and on success moves the PDF into the shared office cache (office_cache_path + office_cache_evict) so preview and print share one conversion per file version; it prints only when the selection is still the same file (self._path == path). A missing result or an unopenable PDF logs and (same file only) appends the hint "Could not convert the document for printing." to the preview. _print_pdf opens the Poppler document (new_from_file + GLib.filename_to_uri, same pattern as _render_pdf), builds a Gtk.PrintOperation (n_pages, job name "nemo-previewer – <file>", draw-page connected) and runs it with PRINT_DIALOG and the Nemo toplevel as parent. _print_draw_page renders one Poppler page per print page via page.render_for_printing (print resolution) after a uniform cr.scale of paper points over document points. Note: the print dialog window is created by GTK itself, so the center_window rule does not apply to it. F80 (1.9.0, user wish "print function should also work for PDF files"): _print_document takes the PDF shortcut before the office logic – the guard relaxes to poppler-only for a .pdf path (soffice is not needed) and _print_pdf(path, path) prints the file itself directly; the office cache/conversion machinery stays untouched for office documents. B23 (1.15.4, deploy feedback: printing an office document to PDF produced visibly WIDER margins than the document – the page was scaled into the printable area of the DEFAULT page setup, paper minus the platform default margins, so the document shrank): _print_pdf now sets an explicit Gtk.PageSetup built FROM the document – paper size and orientation from the first Poppler page (landscape when width > height, custom paper via Gtk.PaperSize.new_custom in points), margins 0 because the document already carries its own – the page prints 1:1 with exactly the document's margins; the uniform min-scale in _print_draw_page stays as the fallback for mixed page sizes. 1.15.5 (B24, deploy feedback: the setup was silently suppressed – "object of type GtkPrintOperation does not have property page-setup", so the wide default margins stayed): Gtk.PrintOperation has NO page-setup property – that is the WebKit2.PrintOperation property name; the documented GTK3 API is set_default_page_setup(). The setup now goes through it; the print-settings property is valid on Gtk.PrintOperation and stays.
+```
+
+### DOC-DOC-21 – Docstring: \_office\_cache\_store
+
+- **Module:** previewer\_render\_docs.py
+- **Location:** `\_office\_cache\_store` (module level)
+- **Reason:** P4 – atomic cache publication preventing partial reads across windows.
+
+```text
+Publishes a converted Office PDF into the cache directory atomically via a temporary file and os.replace (handles EXDEV safely).
+```
+
+### DOC-DOC-22 – Docstring: \_pdf\_clamp\_page / \_pdf\_clean\_text
+
+- **Module:** previewer\_render\_docs.py
+- **Location:** `\_pdf\_clamp\_page`, `\_pdf\_clean\_text` (module level)
+- **Reason:** 1.26.0 – page-number clamping and Poppler text cleanup helpers.
+
+```text
+_pdf_clamp_page bounds a 1-based page number to [1, count]; _pdf_clean_text normalizes line endings and strips stray control characters from extracted PDF text.
+```
+
+### DOC-DOC-23 – Docstring: \_surface\_mean\_luma
+
+- **Module:** previewer\_render\_docs.py
+- **Location:** `DocsRendererMixin.\_surface\_mean\_luma` (method)
+- **Reason:** P4 – zero-copy luminance probe on a Cairo ARGB32 ImageSurface for auto dark-mode inversion.
+
+```text
+Samples a 16×16 grid directly from a Cairo ARGB32 ImageSurface buffer to compute Rec.601 mean luminance without creating an intermediate pixbuf.
+```
+
+### DOC-DOC-24 – Docstring: PDF page widget & coordinate helpers (1.26.1)
+
+- **Module:** previewer\_render\_docs.py
+- **Location:** `DocsRendererMixin.\_pdf\_make\_page\_widget`, `.\_on\_pdf\_page\_realize`, `.\_pdf\_widget\_to\_pt`, `.\_pdf\_make\_rect`, `.\_pdf\_sel\_highlight\_rgba` (methods)
+- **Reason:** 1.26.1 – interactive DrawingArea page widgets and widget↔Poppler coordinate mapping.
+
+```text
+Builds focusable Gtk.DrawingArea widgets for PDF pages (with text-selection cursor on realize), converts widget pixels to PDF points, constructs Poppler.Rectangle bounds, and resolves the GTK theme selection highlight RGBA.
+```
+
+### DOC-DOC-25 – Docstring: PDF text-selection engine (1.26.1)
+
+- **Module:** previewer\_render\_docs.py
+- **Location:** `DocsRendererMixin.\_pdf\_sel\_recompute\_rects`, `.\_pdf\_sel\_extract\_text`, `.\_pdf\_sel\_clear`, `.\_pdf\_set\_primary`, `.\_pdf\_copy\_text`, `.\_pdf\_select\_all\_page` (methods)
+- **Reason:** 1.26.1 – Poppler selection geometry, text extraction, clipboard/PRIMARY sync, and select-all.
+
+```text
+Computes Poppler selection highlight rectangles (glyph/word/line), extracts selected text, syncs X11 PRIMARY and CLIPBOARD selections with flash feedback, clears selection, and selects all text on a page.
+```
+
+### DOC-DOC-26 – Docstring: PDF page paint, pointer, keyboard & context-menu handlers (1.26.1)
+
+- **Module:** previewer\_render\_docs.py
+- **Location:** `DocsRendererMixin.\_on\_pdf\_page\_draw`, `.\_on\_pdf\_page\_btn\_press`, `.\_on\_pdf\_page\_motion`, `.\_on\_pdf\_page\_btn\_release`, `.\_on\_pdf\_page\_key\_press`, `.\_pdf\_show\_context\_menu` (methods)
+- **Reason:** 1.26.1 – draws page + selection overlay and handles drag/double/triple-click, Ctrl+C/Ctrl+A/Esc, and right-click menu.
+
+```text
+Paints the scaled page pixbuf and translucent selection overlay on each DrawingArea; handles left-drag glyph/word/line selection, right-click context menu (Copy / Select page), and Ctrl+C / Ctrl+A / Escape shortcuts.
+```
+
+### DOC-DOC-27 – Docstring: PDF header navigation, page jump & copy (1.26.0)
+
+- **Module:** previewer\_render\_docs.py
+- **Location:** `DocsRendererMixin.\_make\_pdf\_hdr\_btn`, `.\_pdf\_update\_nav`, `.\_on\_pdf\_page\_jump\_clicked`, `.\_pdf\_page\_y\_offset`, `.\_pdf\_scroll\_to\_index`, `.\_pdf\_scroll\_to\_index\_idle`, `.\_pdf\_jump\_to`, `.\_pdf\_extract\_page\_text`, `.\_pdf\_flash\_status`, `.\_on\_pdf\_copy\_clicked` (methods)
+- **Reason:** 1.26.0 – PDF header controls, clickable page-jump popover, scroll positioning, and copy action.
+
+```text
+Builds compact PDF header buttons, updates the "Page X of Y" label and prev/next sensitivity, opens the clickable page-jump popover, scrolls accurately to target pages (or queues pending jumps for lazy-loaded pages), extracts page/selection text for copy, and flashes transient status messages.
+```
+
+### DOC-DOC-28 – Docstring: LibreOffice isolated subprocess helpers (S8)
+
+- **Module:** previewer\_render\_docs.py
+- **Location:** `DocsRendererMixin.\_soffice\_profile\_uri`, `.\_soffice\_argv`, `.\_kill\_proc\_group`, `.\_spawn\_soffice\_job` (methods)
+- **Reason:** S8 – isolated per-job LibreOffice profile, argv builder, process-group timeout kill, and shared conversion spawner.
+
+```text
+Builds an isolated temporary UserInstallation file:// URI and headless soffice argv, spawns LibreOffice in its own process group with a timeout kill/reap guard (_kill_proc_group), and delivers completion to done_cb for both preview and print conversions.
 ```
 
 ---
@@ -3106,14 +3818,14 @@ MOBI/PRC (Palm container): book title and author (EXTH). Returns (rows, None) �
 F60 (0.45.0): read() window over a file with a budget – tarfile in stream mode (r|gz, r|xz) only needs read(), and the budget stops the icon hunt in huge packages with an EOFError (cap pattern like R11/B5 instead of memory pressure).
 ```
 
-### TXT-DOC-27 – Docstring: \_tar\_sniff\_mode
+### TXT-DOC-27 – Docstring: \_tar\_open\_capped
 
 - **Module:** previewer\_render\_text.py
-- **Location:** `\_tar\_sniff\_mode` (module level)
-- **Reason:** F60.1 – compression from magic bytes, not member names.
+- **Location:** `\_tar\_open\_capped` (module level)
+- **Reason:** F60.1/S5 – opens tar streams by magic bytes behind a decompressed byte cap (replaces `_tar_sniff_mode`).
 
 ```text
-F60.1 (0.45.1): tarfile mode from the MAGIC BYTES of the member – gz and xz are on-board tools, zst is not (None → caller shows a hint or leaves the icon out). Guessing from the ar member name became the invalid-header finding: depending on the tool the names carry IEEE slashes ('control.tar.gz/').
+F60.1/S5 (replaces _tar_sniff_mode): inspects the member's magic bytes (gzip, xz, raw; zst returns None), wraps the decompressor in _BoundedReader(decomp_cap) BEFORE tarfile parses any headers (blocking PAX/tar bombs), and returns (tarfile, bounded_reader).
 ```
 
 ### TXT-DOC-28 – Docstring: \_pkg\_icon\_score
@@ -3480,10 +4192,10 @@ F8: returns (headers, rows, delim, truncated).
 
 - **Module:** previewer\_render\_text.py
 - **Location:** `\_sqlite\_data` (module level)
-- **Reason:** F6 – schema-driven table list with progress cap.
+- **Reason:** F6/S7 – hardened read-only schema-driven table list with progress cap.
 
 ```text
-F6: Table list (name, columns, row count) from the schema. The magic check sends foreign files (.db is not always SQLite) to the open hint. The progress cap stops endless COUNT scans over huge tables (F60 lesson: the preview must be there immediately).
+F6/S7: verifies regular file and 16-byte SQLite magic, opens via immutable read-only RFC 8089 URI (_sqlite_ro_uri) with _sqlite_authorizer, skips virtual tables (_sqlite_is_virtual_table), and enforces a step/wall-clock progress handler cap so untrusted or huge databases cannot hang or execute extensions.
 ```
 
 ### TXT-DOC-65 – Docstring: TextRendererMixin (class)
@@ -3493,7 +4205,7 @@ F6: Table list (name, columns, row count) from the schema. The magic check sends
 - **Reason:** Class marker – all text-side renderers.
 
 ```text
-Mixin: renderers for text, Markdown, EML, e-book, font, vCard.
+Mixin: renderers for plain text, Markdown, EML, structured data (JSON/YAML/XML/TOML), e-books, packages, CSV, SQLite, fonts, vCard, and ICS.
 ```
 
 ### TXT-DOC-66 – Docstring: \_read\_text\_file
@@ -3943,7 +4655,7 @@ _markdown_markup replaces the direct _markdown_to_pango calls in the preview and
 - **Reason:** F83 – user decision after the 1.12.1 field test: the Markdown preview must render as a real HTML document (WebKit), not as a Pango text approximation.
 
 ```text
-F83 (1.13.0, branch feature/markdown-it): _render_markdown dispatches to the WebKit path when HAVE_WEBKIT and the second engine _MDIT_HTML are present and markdown_engine is not "legacy" – any failure falls back to the Pango adapter (TXT-DOC-109), which also stays responsible for the print path. _MDIT_HTML is a second per-process markdown-it build with html=True (raw HTML like <kbd>, <br>, <details>/<summary> passes through) plus the tasklists plugin (real checkboxes) and its own render rules for front matter and math tokens (dollarmath ships no HTML rules – without them the built-in renderer would die on the token type). _markdown_html parses, runs _md_html_callouts (a blockquote whose first own paragraph starts with [!type] gets the class md-callout-<type>, the marker is stripped from the first text child, the title comes from a CSS ::before rule), renders, then applies the Obsidian dialect and Pandoc sub/sup to the RENDERED markup (_md_html_extras – a code-split regex keeps <pre>/<code> segments untouched: wikilinks with and without label, ![[embeds]] as an image when the target exists next to the file, ==mark==, %%comments%% removed, ~sub~ / ^sup^). Relative <img src> targets resolve against the file's folder to file:// URIs (the _local_img closure inside _md_html_extras, URIs via _md_html_file_uri); load_html gets the same folder as base_uri. _md_html_highlight recolors <pre><code class="language-…"> blocks via Pygments (inline styles, style monokai on a dark theme) when python3-pygments is installed. _md_html_shell wraps everything in a minimal document whose CSS derives border/code/mark colors from the widget's foreground color and takes background/foreground from the style context (dark detection via luminance) plus the B12 font size (effective_text_font). The WebView disables JavaScript and plugins and never navigates: decide-policy (TXT-DOC-110, _md_webview_policy) ignores navigation/new-window decisions and hands the URI to _open_uri_externally (show_uri_on_window, xdg-open fallback). 1.13.1 (B15, deploy feedback): the setters become set_property calls ("enable-javascript", "enable-plugins" in its own guard – the GIR method names differ between WebKit builds), the URI comes from the navigation action's REQUEST (get_request().get_uri()) and decision.ignore() runs UNCONDITIONALLY so a failed URI extraction can never let the preview navigate; against the VirtualBox WebKit2GTK bug (page paints once, scrolling never repaints) the module sets WEBKIT_DISABLE_DMABUF_RENDERER=1 and WEBKIT_DISABLE_COMPOSITING_MODE=1 via os.environ.setdefault (a user-set value wins). 1.13.2 (B16, deploy feedback): WebKit fires a navigation decision for the PROGRAMMATIC load_html load itself (base URI = the file's folder) – B15's unconditional ignore() cancelled the preview's own load (blank preview) and opened the folder in a new Nemo window. The handler now distinguishes: only REAL link clicks (is_user_gesture()) are ignored and opened externally; the programmatic load and same-document anchor jumps (URI = base URI + #fragment, the base is remembered in _md_base_uri) proceed via decision.use(). 1.14.0 (F84, security, user request): links that lead outside are DEAD links, globally for all file types – the policy allows ONLY the own document (the programmatic load, whose URI is the remembered base, and same-document anchor jumps); EVERY other navigation, gesture or not (link clicks, a meta refresh in raw HTML), is ignored and logged ("blocked:" dbg line). _open_uri_externally (show_uri_on_window, xdg-open fallback) is REMOVED together with the now-unused subprocess import – the extension has no path out of the preview at all (the WebKit preview was the only clickable-link surface; PDF/EML/e-book render links as plain text, the Pango markdown fallback shows the URL as small grey text). Links stay recognizable through the theme link styling but have no function. 1.15.0 (F85): _markdown_html and _md_html_shell gained the optional extra_css parameter – the PRINT path (TXT-PRINT-2) reuses the whole pipeline with print clothing (white paper, black text, @page margins). 1.15.1 (B17/B18, deploy feedback): _md_html_shell appends the GTK theme font family to the CSS via the new module-level _md_font_family() (reads gtk-font-name from Gtk.Settings, strips the trailing size, caches "family,sans-serif", sans-serif fallback) – preview and print follow the theme font instead of WebKit's serif default; the pre CSS changes from overflow-x:auto to white-space:pre-wrap;overflow-wrap:anywhere so long code lines WRAP instead of forcing a horizontal scrollbar (B18). 1.15.2 (B20, deploy feedback: printed content was clipped at the sheet edge): _MD_HTML_CSS caps img at max-width:100%;height:auto – oversized images shrink to the pane instead of forcing a horizontal scrollbar, and the same rule keeps them inside the printable area in print – and inline code wraps via overflow-wrap:anywhere; the print path adds the wider wrap rules on top (TXT-PRINT-2). 1.15.3 (B21, deploy feedback: the 1.15.2 img rule killed the WHOLE markdown preview AND the WebKit print – every file fell back with "not enough arguments for format string"): _MD_HTML_CSS goes through %-string formatting, and the raw % in max-width:100%; became a format conversion – CPython fetches the next argument BEFORE validating the conversion character (unicode_format_getnextarg runs before the switch in unicode_format_arg_format), and the argument pointer is only reset by %(key)s conversions, so the stray %; after the last mapping lookup raised exactly that TypeError. The rule now escapes the percent sign (max-width:100%% renders as a literal 100% after formatting); the print extra_css is concatenated AFTER the mapping step and never %-formatted, so its raw 100% stays unescaped. 1.19.0 (F89): the two dollarmath render rules become env-aware - with env["mathjax"] they emit md-math containers that keep the delimiters for MathJax (TXT-MATHJAX-1), without it the ordinary code elements remain. 1.19.1 (F89 follow-up, deploy finding "block math stays raw code, inline renders"): the code-split of \_md\_html\_extras protects the md-math containers as well - the Pandoc ^sup^ rule split a two-caret formula inside a container (the stripped block content is a single line), and MathJax, which collects text per element and scans each string separately, no longer found the closing $$ delimiter in the first fragment, so the display formula was never typeset; the split regex now also matches <span class="md-math">…</span> and <div class="md-math">…</div>, so none of the Obsidian/Pandoc rules (sup, sub, mark, comments, wikilinks, embeds) can ever reach TeX content - the off pipeline is unchanged, code elements were already protected. 1.19.2 (B30, deploy finding "Einheitsbrei" - in files whose lines are separated by single line breaks without blank lines, the HTML preview collapsed every paragraph into one continuous block of text): the HTML engine is built with breaks: true (BOTH the gfm-like and the commonmark branch) - a single newline inside a paragraph is a CommonMark soft break and rendered as a space before, while the Pango paths and Obsidian keep the line ending; soft breaks now render as <br> in preview and print (both share the engine), the Pango paths are unchanged, and the mathjax selftest fixture gains a two-line paragraph asserting the <br>. 1.19.3 (B32, deploy finding - the preview painted a WHITE background until the document finished rendering, hard on dark themes even as a brief flicker): the markdown preview webview gets set_background_color() with the theme background color immediately after creation, BEFORE load_html() runs - a WebKit2 webview paints its default white for every paint before the first content arrives, and only the loaded body css switched the preview to the theme colors afterwards; the eml preview keeps its white ground on purpose (F86: mails are designed for a light background) and the two print webviews are offscreen, so neither flashes.
+F83 (1.13.0, branch feature/markdown-it): _render_markdown dispatches to the WebKit path when HAVE_WEBKIT and the second engine _MDIT_HTML are present and markdown_engine is not "legacy" – any failure falls back to the Pango adapter (TXT-DOC-109), which also stays responsible for the print path. _MDIT_HTML is a second per-process markdown-it build with html=True (raw HTML like <kbd>, <br>, <details>/<summary> passes through) plus the tasklists plugin (real checkboxes) and its own render rules for front matter and math tokens (dollarmath ships no HTML rules – without them the built-in renderer would die on the token type). _markdown_html parses, runs _md_html_callouts (a blockquote whose first own paragraph starts with [!type] gets the class md-callout-<type>, the marker is stripped from the first text child, the title comes from a CSS ::before rule), renders, then applies the Obsidian dialect and Pandoc sub/sup to the RENDERED markup (_md_html_extras – a code-split regex keeps <pre>/<code> segments untouched: wikilinks with and without label, ![[embeds]] as an image when the target exists next to the file, ==mark==, %%comments%% removed, ~sub~ / ^sup^). Relative <img src> targets resolve against the file's folder to file:// URIs (the _local_img closure inside _md_html_extras, URIs via _md_html_file_uri); load_html gets the same folder as base_uri. _md_html_highlight recolors <pre><code class="language-…"> blocks via Pygments (inline styles, style monokai on a dark theme) when python3-pygments is installed. _md_html_shell wraps everything in a minimal document whose CSS derives border/code/mark colors from the widget's foreground color and takes background/foreground from the style context (dark detection via luminance) plus the B12 font size (effective_text_font). The WebView disables JavaScript and plugins and never navigates: decide-policy (TXT-DOC-110, _md_webview_policy) ignores navigation/new-window decisions and hands the URI to _open_uri_externally (show_uri_on_window, xdg-open fallback). 1.13.1 (B15, deploy feedback): the setters become set_property calls ("enable-javascript", "enable-plugins" in its own guard – the GIR method names differ between WebKit builds), the URI comes from the navigation action's REQUEST (get_request().get_uri()) and decision.ignore() runs UNCONDITIONALLY so a failed URI extraction can never let the preview navigate; against the VirtualBox WebKit2GTK bug (page paints once, scrolling never repaints) the module sets WEBKIT_DISABLE_DMABUF_RENDERER=1 and WEBKIT_DISABLE_COMPOSITING_MODE=1 via os.environ.setdefault (a user-set value wins). 1.13.2 (B16, deploy feedback): WebKit fires a navigation decision for the PROGRAMMATIC load_html load itself (base URI = the file's folder) – B15's unconditional ignore() cancelled the preview's own load (blank preview) and opened the folder in a new Nemo window. The handler now distinguishes: only REAL link clicks (is_user_gesture()) are ignored and opened externally; the programmatic load and same-document anchor jumps (URI = base URI + #fragment, the base is remembered in _md_base_uri) proceed via decision.use(). 1.14.0 (F84, security, user request): links that lead outside are DEAD links, globally for all file types – the policy allows ONLY the own document (the programmatic load, whose URI is the remembered base, and same-document anchor jumps); EVERY other navigation, gesture or not (link clicks, a meta refresh in raw HTML), is ignored and logged ("blocked:" dbg line). _open_uri_externally (show_uri_on_window, xdg-open fallback) is REMOVED together with the now-unused subprocess import – the extension has no path out of the preview at all (the WebKit preview was the only clickable-link surface; PDF/EML/e-book render links as plain text, the Pango markdown fallback shows the URL as small grey text). Links stay recognizable through the theme link styling but have no function. 1.15.0 (F85): _markdown_html and _md_html_shell gained the optional extra_css parameter – the PRINT path (TXT-PRINT-2) reuses the whole pipeline with print clothing (white paper, black text, @page margins). 1.15.1 (B17/B18, deploy feedback): _md_html_shell appends the GTK theme font family to the CSS via the new module-level _md_font_family() (reads gtk-font-name from Gtk.Settings, strips the trailing size, caches "family,sans-serif", sans-serif fallback) – preview and print follow the theme font instead of WebKit's serif default; the pre CSS changes from overflow-x:auto to white-space:pre-wrap;overflow-wrap:anywhere so long code lines WRAP instead of forcing a horizontal scrollbar (B18). 1.15.2 (B20, deploy feedback: printed content was clipped at the sheet edge): _MD_HTML_CSS caps img at max-width:100%;height:auto – oversized images shrink to the pane instead of forcing a horizontal scrollbar, and the same rule keeps them inside the printable area in print – and inline code wraps via overflow-wrap:anywhere; the print path adds the wider wrap rules on top (TXT-PRINT-2). 1.15.3 (B21, deploy feedback: the 1.15.2 img rule killed the WHOLE markdown preview AND the WebKit print – every file fell back with "not enough arguments for format string"): _MD_HTML_CSS goes through %-string formatting, and the raw % in max-width:100%; became a format conversion – CPython fetches the next argument BEFORE validating the conversion character (unicode_format_getnextarg runs before the switch in unicode_format_arg_format), and the argument pointer is only reset by %(key)s conversions, so the stray %; after the last mapping lookup raised exactly that TypeError. The rule now escapes the percent sign (max-width:100%% renders as a literal 100% after formatting); the print extra_css is concatenated AFTER the mapping step and never %-formatted, so its raw 100% stays unescaped. 1.19.0 (F89): the two dollarmath render rules become env-aware - with env["mathjax"] they emit md-math containers that keep the delimiters for MathJax (TXT-MATHJAX-1), without it the ordinary code elements remain. 1.19.1 (F89 follow-up, deploy finding "block math stays raw code, inline renders"): the code-split of \_md\_html\_extras protects the md-math containers as well - the Pandoc ^sup^ rule split a two-caret formula inside a container (the stripped block content is a single line), and MathJax, which collects text per element and scans each string separately, no longer found the closing $$ delimiter in the first fragment, so the display formula was never typeset; the split regex now also matches <span class="md-math">…</span> and <div class="md-math">…</div>, so none of the Obsidian/Pandoc rules (sup, sub, mark, comments, wikilinks, embeds) can ever reach TeX content - the off pipeline is unchanged, code elements were already protected. 1.19.2 (B30, deploy finding "Einheitsbrei" - in files whose lines are separated by single line breaks without blank lines, the HTML preview collapsed every paragraph into one continuous block of text): the HTML engine is built with breaks: true (BOTH the gfm-like and the commonmark branch) - a single newline inside a paragraph is a CommonMark soft break and rendered as a space before, while the Pango paths and Obsidian keep the line ending; soft breaks now render as <br> in preview and print (both share the engine), the Pango paths are unchanged, and the mathjax selftest fixture gains a two-line paragraph asserting the <br>. 1.19.3 (B32, deploy finding - the preview painted a WHITE background until the document finished rendering, hard on dark themes even as a brief flicker): the markdown preview webview gets set_background_color() with the theme background color immediately after creation, BEFORE load_html() runs - a WebKit2 webview paints its default white for every paint before the first content arrives, and only the loaded body css switched the preview to the theme colors afterwards; the eml preview keeps its white ground on purpose (F86: mails are designed for a light background) and the two print webviews are offscreen, so neither flashes. 1.28.2 (security audit): _md_html_sanitize now neutralizes CSS url()/image-set()/@import/expression() across <style> blocks and inline style attributes, confines all non-<img> subresource attributes (_md_subres_clean) and local images (_md_safe_local_path) strictly inside base_dir, and strips HTML5 no-space on* event handlers (_strip_event_handlers).
 ```
 
 ### TXT-PRINT-1 – Print for Markdown and EML (F78)
@@ -3994,6 +4706,146 @@ F89 (1.19.0, user wish after the 1.18.0 deploy: "Jetzt wäre es schön, wenn wir
 
 ```text
 F86 (1.16.0, user report "Ich habe festgestellt, das eml-Dateien die HTML beinhalten, ebenfalls nur Text darstellen"): _eml_body preferred text/plain and pushed an HTML body through _html_to_text – formatting, tables and inline images were gone. Now, when the mail has an HTML body (get_body(preferencelist=("html",))), preview AND print render it through the WebKit pipeline. Mail HTML is UNTRUSTED content, so everything remote is neutralized BEFORE the markup reaches WebKit (_eml_html_sanitize): script blocks, meta refresh and base tags are removed, every http(s) reference in src/href/background/poster/srcset/action/formaction (quoted or bare) is emptied, and remote CSS url() targets are blanked – no network request can even start, tracking pixels render as empty space, links stay dead (consistent with F84). Inline images ride as data: URIs: _eml_cid_map collects the mail's Content-ID parts (walk over the message, 24 MB total cap, R4 discipline) and the cid: references resolve against that map; unknown cids become a transparent 1-px placeholder. _eml_html_doc embeds the sanitized body in a minimal shell on WHITE ground (mails are designed for light backgrounds, also in the dark theme) and injects the shell CSS (img/table max-width, overflow-wrap, pre-wrap) before the closing head when the mail is a full document. The preview webview (JavaScript/plugins off, no base_uri) runs its OWN policy handler _eml_webview_policy: only the programmatic load and same-document anchor jumps (about:blank) proceed – every other navigation (link click, meta refresh, form) is ignored and logged as "blocked:" (F84: no way out). The print path (user decision: print renders the HTML too) reuses the F85 machinery: _eml_print_html builds the print document (extra_css body{margin:0;padding:0;} plus break rules) in an offscreen webview and hands over to _md_print_loaded – the A4/15-mm preset (B19/B23/B24) and the dialog flow are shared with the Markdown print; plain mails, a missing WebKit or any error keep the Pango text print (TXT-PRINT-1) as the fallback. 1.16.1 (B27, security audit): the policy handler only sees NAVIGATION decisions – SUBRESOURCE loads (img, CSS, SVG use) never reach it, so the sanitizer itself must neutralize every subresource vector. Six gaps closed: iframe/object/embed are removed as ELEMENTS (a data:text/html iframe could have loaded remote subresources after sanitizing), the attribute list gained xlink:href (SVG use/image) and data (object), the scheme block now also covers file:/ftp: (mail HTML must not touch the local disk) and data: EXCEPT data:image/ (embedded base64 images stay legitimate), srcset is emptied as a WHOLE when one blocked scheme appears anywhere among its candidates, url() additionally blocks protocol-relative (//host) and data:text/ targets (a data:text/css stylesheet could hide an @import as base64), and @import statements are stripped completely. The selftest fixture eml-html pins all of this (PAN-SELFTEST-2). 1.16.2 (B28, deploy finding): the panel selftest imports \_eml\_html\_body as a MODULE function, but it was defined as a TextRendererMixin method (it never used self) – the import failed at Nemo start and the whole extension did not load. The function now lives at module level next to the other \_eml\_ helpers; the class method is gone, both call sites (\_render\_eml, \_eml\_print\_html) call it directly. Lesson recorded: byte-exact verification cannot catch import/semantic breaks – the static import-consistency check (every module-level import name must exist as a module-level def/class/assignment in the target) is now part of the round.
+```
+
+### TXT-DOC-111 – Docstring: \_md\_char\_w
+
+- **Module:** previewer\_render\_text.py
+- **Location:** `\_md\_char\_w` (module level)
+- **Reason:** Display-column width helper for ASCII Markdown table alignment.
+
+```text
+Returns the terminal display width (0, 1, or 2) of a Unicode character for padding Pango Markdown table columns accurately.
+```
+
+### TXT-DOC-112 – Docstring: \_md\_safe\_local\_path / \_same\_file\_uri
+
+- **Module:** previewer\_render\_text.py
+- **Location:** `\_md\_safe\_local\_path`, `\_same\_file\_uri` (module level)
+- **Reason:** S3/S4 – local path containment for Markdown embeds and WebKit file:// URI matching.
+
+```text
+_md_safe_local_path resolves a relative Markdown image/embed path via realpath and rejects anything escaping base_dir; _same_file_uri compares two file:// URIs tolerating percent-encoding case and localhost normalization.
+```
+
+### TXT-DOC-113 – Docstring: Pygments cache & guard helpers
+
+- **Module:** previewer\_render\_text.py
+- **Location:** `\_pyg\_get\_formatter`, `\_pyg\_get\_lexer`, `\_pyg\_block\_too\_long` (module level)
+- **Reason:** Caches Pygments formatters/lexers and caps huge code blocks against regex stalls.
+
+```text
+Caches light/dark Pygments HtmlFormatter instances and language lexers, and skips syntax highlighting on oversized or minified code blocks (_pyg_block_too_long).
+```
+
+### TXT-DOC-114 – Docstring: HTML & CSS sanitization helpers (S1/S2/1.28.2)
+
+- **Module:** previewer\_render\_text.py
+- **Location:** `\_strip\_html\_block\_tags`, `\_css\_unescape`, `\_css\_decode`, `\_css\_clean\_urls`, `\_sanitize\_css\_text`, `\_unpack\_attr\_match`, `\_sanitize\_style\_attr`, `\_md\_href\_clean`, `\_md\_img\_src\_clean`, `\_md\_subres\_clean`, `\_strip\_event\_handlers`, `\_md\_html\_sanitize`, `\_eml\_attr\_clean` (module level)
+- **Reason:** S1/S2/1.28.2 – linear-time HTML/CSS/URI/event-handler sanitizers for Markdown and EML WebKit previews.
+
+```text
+Strip dangerous block/void elements (<script>, <iframe>, <object>, <embed>, <meta>, <base>, <link>, <form>), decode CSS escapes and neutralize url()/image-set()/@import/expression(), enforce safe URI schemes and base_dir containment on href/img/subresource attributes, and remove inline on* event handlers (including HTML5 no-space attributes).
+```
+
+### TXT-DOC-115 – Docstring: \_BoundedReader (class) / \_tar\_strip\_prefix / \_tar\_read\_member\_capped
+
+- **Module:** previewer\_render\_text.py
+- **Location:** `\_BoundedReader` (class, incl. `close`), `\_tar\_strip\_prefix`, `\_tar\_read\_member\_capped` (module level)
+- **Reason:** S5 – decompression-bomb caps and safe member extraction for DEB/Arch tar streams.
+
+```text
+_BoundedReader wraps a stream with a hard decompressed byte budget; _tar_strip_prefix removes leading './' without stripping dotfile names like '.PKGINFO'; _tar_read_member_capped extracts regular files up to limit bytes.
+```
+
+### TXT-DOC-116 – Docstring: \_font\_ensure\_tmpdir / \_font\_cleanup\_tmpdir
+
+- **Module:** previewer\_render\_text.py
+- **Location:** `\_font\_ensure\_tmpdir`, `\_font\_cleanup\_tmpdir` (module level)
+- **Reason:** B1 – manages and cleans up the per-process fontconfig scratch directory on exit.
+
+```text
+Creates the per-process temporary font directory on first font preview and removes it at process exit via atexit so Nemo restarts leave no orphaned /tmp/previewer-font-* directories.
+```
+
+### TXT-DOC-117 – Docstring: \_eml\_safe\_filename
+
+- **Module:** previewer\_render\_text.py
+- **Location:** `\_eml\_safe\_filename` (module level)
+- **Reason:** S4 – sanitizes untrusted MIME attachment filenames before extraction.
+
+```text
+Reduces an EML attachment header name to a safe single-segment basename free of path separators, NUL/control characters, and dot-segments.
+```
+
+### TXT-DOC-118 – Docstring: SQLite hardening helpers (S7)
+
+- **Module:** previewer\_render\_text.py
+- **Location:** `\_sqlite\_ro\_uri`, `\_sqlite\_is\_virtual\_table`, `\_sqlite\_authorizer`, `\_sqlite\_display\_text` (module level)
+- **Reason:** S7 – read-only URI encoding, virtual-table detection, SQL authorizer whitelist, and safe display truncation.
+
+```text
+Builds a percent-encoded RFC 8089 immutable read-only SQLite URI, detects CREATE VIRTUAL TABLE skipping comments, restricts SQL actions to SELECT/READ, and sanitizes/caps schema display strings.
+```
+
+### TXT-DOC-119 – Docstring: \_render\_text
+
+- **Module:** previewer\_render\_text.py
+- **Location:** `TextRendererMixin.\_render\_text` (method)
+- **Reason:** Plain-text and source-code preview renderer.
+
+```text
+Reads up to MAX_TEXT_BYTES / MAX_TEXT_LINES via _read_text_file, displays the text in a monospace _text_view (with optional syntax highlighting and line numbers), and appends a truncation hint when capped.
+```
+
+### TXT-DOC-120 – Docstring: \_font\_scale\_start / \_font\_scale\_step
+
+- **Module:** previewer\_render\_text.py
+- **Location:** `TextRendererMixin.\_font\_scale\_start`, `.\_font\_scale\_step` (methods)
+- **Reason:** F68 – debounced, generation-guarded idle rebuild of font waterfall pixbufs on resize.
+
+```text
+Starts the idle rebuild after column resize settles (_font_scale_start) and re-renders one font face pixbuf per idle cycle (_font_scale_step), aborting on destroy or stale _font_scale_gen.
+```
+
+### TXT-DOC-121 – Docstring: \_render\_structured\_data & header helpers (1.27.0)
+
+- **Module:** previewer\_render\_text.py
+- **Location:** `TextRendererMixin.\_render\_structured\_data`, `.\_struct\_flash\_status`, `.\_struct\_copy\_to\_clipboard`, `.\_make\_struct\_hdr\_btn` (methods)
+- **Reason:** 1.27.0 – collapsible TreeView and pretty-print switcher for JSON, YAML, XML, and TOML.
+
+```text
+Parses JSON/YAML/XML/TOML files into a collapsible Key/Value/Type Gtk.TreeView (with expand/collapse, path/value copy, and node/depth caps) plus 1-click toggle to pretty-printed or formatted source view (auto-detected for minified JSON/XML), with compact header buttons and transient status flash.
+```
+
+### TXT-DOC-122 – Docstring: Structured data pretty-print & minification helpers (1.27.0 / 1.28.2)
+
+- **Module:** previewer\_render\_text.py
+- **Location:** `\_struct\_is\_minified`, `\_struct\_pretty\_json\_bounded`, `\_xml\_escape\_text`, `\_xml\_escape\_attr`, `\_struct\_pretty\_xml\_bounded`, `\_struct\_pretty\_xml` (module level)
+- **Reason:** 1.27.0/1.28.2 – detects minified JSON/XML and pretty-prints iteratively under a strict output byte cap.
+
+```text
+Detects single-line/minified JSON or XML and stream-formats JSON/XML iteratively under a hard byte cap (preventing deep-indentation OOM while escaping XML text and attributes cleanly).
+```
+
+### TXT-DOC-123 – Docstring: Structured data TreeStore builders (1.27.0)
+
+- **Module:** previewer\_render\_text.py
+- **Location:** `\_struct\_cell\_text`, `\_struct\_scalar\_info`, `\_struct\_join\_path`, `\_struct\_populate\_data`, `\_xml\_split\_tag`, `\_struct\_populate\_xml` (module level)
+- **Reason:** 1.27.0 – formats scalar cells/paths and populates Gtk.TreeStore nodes under node/depth caps.
+
+```text
+Formats single-line cell strings, scalar type labels, and copyable JSONPath/XPath-like paths, and populates the Gtk.TreeStore for Python data structures (JSON/YAML/TOML) and ElementTree XML nodes under _STRUCT_NODE_CAP and _STRUCT_DEPTH_CAP.
+```
+
+### TXT-DOC-124 – Docstring: Bounded YAML loader & basic fallback parser (1.27.0 / 1.28.2)
+
+- **Module:** previewer\_render\_text.py
+- **Location:** `\_YamlFallbackNeeded` (class), `\_struct\_yaml\_loader`, `\_struct\_parse\_yaml`, `\_yaml\_strip\_comment`, `\_yaml\_split\_kv`, `\_yaml\_split\_flow`, `\_yaml\_parse\_scalar`, `\_yaml\_parse\_basic`, `\_yaml\_read\_block\_scalar`, `\_yaml\_parse\_block` (module level)
+- **Reason:** 1.27.0/1.28.2 – safe bounded PyYAML SafeLoader (anti-alias-bomb) plus minimal pure-Python YAML fallback.
+
+```text
+Builds a bounded PyYAML SafeLoader blocking alias bombs, cyclic anchors, and excessive depth/nodes (_struct_yaml_loader / _struct_parse_yaml), falling back to a minimal indentation-based pure-Python YAML parser (_yaml_parse_basic and helpers) when PyYAML is unavailable or raises _YamlFallbackNeeded.
 ```
 
 ---

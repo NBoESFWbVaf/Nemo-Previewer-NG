@@ -1,3 +1,6 @@
+# 0. Security Audits: Report Only
+When a security audit is requested, inspect only the package and present the verified findings. Do not apply any code fixes unless explicitly instructed to do so.
+
 # 1. CRITICAL PRE-REQUISITE: Think Before Coding
 **This is the foundational directive and supersedes all implementation steps.**
 *   **Surface Assumptions:** Never attempt to resolve ambiguity through silent guessing.
