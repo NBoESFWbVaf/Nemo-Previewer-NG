@@ -9,6 +9,18 @@ All notable changes to the Nemo Previewer are documented in this file. Format: [
 - Repo cleanup (user decision): the flat module copies in the repository root are gone – the seven `previewer_*.py` modules, `REFERENCE.md` and `po/de.po` live only in the subfolder `nemo-previewer-modules/`, as in the 1.0.0 release tree. The root keeps the entry point `previewer.py`, the docs and the pot file. The INSTALL copy steps now source the modules and the translation catalog from the subfolder (they had referenced root paths that the 1.0.0 tree no longer had). No code change, no version bump – the deployment layout is untouched.
 - Repo cleanup (user decision, follow-up): the two unused duplicate copies `previewer_render_select.py` and `previewer_render_util.py` in `nemo-previewer-modules/` are gone. They were byte-identical leftovers of the module-split era, imported by nothing (the code imports `previewer_select` and `previewer_util`); both were verified byte-identical to the current 1.19.3 modules immediately before deletion, so nothing newer was lost. The real modules are untouched. No code change, no version bump – the deployment layout is untouched.
 
+## \[1.28.2\] – 2026-12-11
+
+### Security
+
+- Security audit & hardening across Markdown/EML sanitization, file actions, and structured data preview (`previewer_render_text.py`, `previewer_toolbar.py`, `previewer_select.py`):
+  - **Markdown local-path containment:** Closed a bypass where relative (`../../...`) or absolute (`/path/...`) paths in inline CSS `url(...)`, SVG `<image>`/`<feImage>`/`<use>`, `<input type="image">`, `srcset`, `poster`, `background`, and `xlink:href` resolved against the Markdown `file://` base URI outside the document's folder. Inline CSS `url(...)` and non-`<img>` subresource attributes now strictly permit only safe raster/font `data:` URIs and local `#id` fragments.
+  - **HTML5 event-handler stripping:** Fixed `_strip_event_handlers` so inline `on*` attributes placed directly after a closing quote without whitespace (e.g. `src="x"onerror="..."`) are stripped reliably in both Markdown and EML previews.
+  - **Executable-bit toggle symlink guard:** Added `O_NOFOLLOW` to `_xbit_probe` and `_on_xbit_clicked` so selecting a symlink never offers or modifies the symlink target's file permissions.
+  - **Atomic symlink-safe archive move:** Replaced `os.path.exists` + `shutil.move` with `os.path.lexists` and an atomic non-overwriting move (`os.link` + `os.unlink`, with `O_CREAT | O_EXCL | O_NOFOLLOW` streaming copy fallback for cross-filesystem moves), preventing dangling symlinks in the archive folder from being followed or existing targets from being overwritten.
+  - **Structured data DoS & memory-amplification bounds:** Added a bounded PyYAML `SafeLoader` tracking per-anchor expanded node weight, nesting depth, cyclic aliases, and multi-document counts; replaced unbounded `json.dumps` / `ElementTree.indent` pretty-printing and subtree copying with output-capped streaming serializers (`MAX_TEXT_BYTES` / 512 KB) to prevent 100x+ memory amplification on deeply nested minified files; switched structured-data file reads to `O_RDONLY | O_NONBLOCK` + `fstat`.
+  - **Selection basename hygiene:** Rejected path separators and `.`/`..` segments when matching fallback TreeView/ATK column candidates against the active folder.
+
 ## \[1.28.1\] – 2026-12-11
 
 ### Fixed

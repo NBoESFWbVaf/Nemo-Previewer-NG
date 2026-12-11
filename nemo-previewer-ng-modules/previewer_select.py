@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """
 nemo-previewer-ng
-previewer_select.py – Version 1.28.1
+previewer_select.py – Version 1.28.2
 
 Selection detection: reads the currently selected file from the
 Nemo view via selection signals, vtable access and GTK/ATK
@@ -862,6 +862,8 @@ class SelectionReader:
             n = (n or "").strip()
             if not n:
                 continue
+            if dir_path and ("/" in n or "\x00" in n or n in (".", "..")):
+                continue
             if dir_path and not os.path.exists(os.path.join(dir_path, n)):
                 # Name probably does not belong to a file entry
                 continue
@@ -870,7 +872,9 @@ class SelectionReader:
             return out
         # Nothing resolvable? Keep the raw name – the panel then shows
         # WHAT was read (important for diagnostics).
-        return [n.strip() for n in names if (n or "").strip()]
+        return [n.strip() for n in names if (n or "").strip()
+                and not (dir_path and ("/" in n or "\x00" in n
+                                       or n.strip() in (".", "..")))]
 
     @staticmethod
     # → REF SEL-DOC-20
@@ -1081,10 +1085,15 @@ class SelectionReader:
                 candidates.append(val.strip())
         # Prefer a resolvable candidate that names a real file
         for cand in candidates:
+            if dir_path and ("/" in cand or "\x00" in cand or cand in (".", "..")):
+                continue
             if not dir_path or os.path.exists(os.path.join(dir_path, cand)):
                 return cand
         if candidates:
-            return candidates[0]
+            for cand in candidates:
+                if not dir_path or ("/" not in cand and "\x00" not in cand
+                                    and cand not in (".", "..")):
+                    return cand
         return fallback_name or None
 
     @staticmethod
@@ -1137,5 +1146,5 @@ class SelectionReader:
 
 
 # Version: checked at load time by the entry point (previewer.py).
-PREVIEWER_VERSION = "1.28.1"
+PREVIEWER_VERSION = "1.28.2"
 dbg("previewer_select %s loaded" % PREVIEWER_VERSION)

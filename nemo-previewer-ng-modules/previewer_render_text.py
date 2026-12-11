@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """
 nemo-previewer-ng
-previewer_render_text.py – Version 1.28.1
+previewer_render_text.py – Version 1.28.2
 
 Text renderers: plain text and source code, structured data
 (JSON/YAML/XML/TOML), Markdown, e-mail, e-books, vCards and the font
@@ -1540,11 +1540,13 @@ _MD_BAD_IMG_SRC_RE = re.compile(
 _HTML_COMMENT_RE = re.compile(r"<!--[\s\S]*?(?:-->|$)")
 _HTML_ANY_TAG_RE = re.compile(
     r"(?is)<[a-z][a-z0-9:-]*(?=[\s/])" + _HTML_ATTRS_PAT + r">")
-_HTML_ON_ATTR_RE = re.compile(
-    r"(?is)\"[^\"]*\"|'[^']*'"
-    r"|([\s/]+)(on[a-z]+)\s*=\s*"
-    r"(?:\"[^\"]*\"|'[^']*'|[^\s\"'>][^\s>]*)"
+_HTML_TAG_ATTR_RE = re.compile(
+    r"(?is)^(<[a-z][a-z0-9:-]*)|"
+    r"([\s/]*)"
+    r"([a-z][a-z0-9:_-]*)"
+    r"(?:\s*=\s*(?:\"[^\"]*\"|'[^']*'|[^\s\"'>][^\s>]*))?"
 )
+_HTML_ON_NAME_RE = re.compile(r"^on[a-z]+$", re.IGNORECASE)
 _STYLE_ATTR_RE = re.compile(r"(?is)\bstyle\s*=\s*" + _ATTR_VAL_PAT)
 _MD_BLOCK_TAGS_RE = re.compile(
     r"(?is)<(/?)(script|iframe|object|style|embed|meta|base|link)"
@@ -1665,7 +1667,7 @@ def _css_decode(val):
     return _CTRL_WS_RE.sub("", s).strip("\"'")
 
 
-def _css_clean_urls(css_text):
+def _css_clean_urls(css_text, strict_local=False):
     if "url" not in css_text.lower():
         return css_text
 
@@ -1673,6 +1675,8 @@ def _css_clean_urls(css_text):
         target = _css_decode(m.group(1)).lower()
         if not target:
             return "url()"
+        if target.startswith("#"):
+            return m.group(0)
         if target.startswith("data:"):
             if (_EML_SAFE_DATA_IMG_RE.match(target)
                     or target.startswith(("data:font/",
@@ -1680,7 +1684,7 @@ def _css_clean_urls(css_text):
                                           "data:application/x-font"))):
                 return m.group(0)
             return "url()"
-        if _EML_BAD_URI_RE.search(target):
+        if strict_local or _EML_BAD_URI_RE.search(target):
             return "url()"
         return m.group(0)
 
@@ -1696,7 +1700,7 @@ def _sanitize_css_text(css_text):
     s = _css_unescape(s)
     low = s.lower()
     if "url" in low:
-        s = _css_clean_urls(s)
+        s = _css_clean_urls(s, strict_local=True)
         low = s.lower()
 
     if "image-set" in low:
@@ -1760,20 +1764,46 @@ def _md_img_src_clean(match):
     return match.group(0)
 
 
+def _md_subres_clean(match):
+    # S1/S4: Markdown non-<img> subresource attributes (SVG <image>,
+    # <use>, <feImage>, <input>, srcset, poster, background,
+    # xlink:href, action, formaction, ping) must never resolve
+    # relative/absolute paths against base_uri or load remote/file
+    # targets; only safe raster data: URIs and local #id fragments
+    # are permitted here (local Markdown images go through <img src>).
+    attr, quote, val = _unpack_attr_match(match)
+    raw = html.unescape(val) if "&" in val else val
+    low = _CTRL_WS_RE.sub("", raw).lower()
+    if not low:
+        return match.group(0)
+    if low.startswith("#") and attr.lower() in ("href", "xlink:href"):
+        return match.group(0)
+    if low.startswith("data:") and _EML_SAFE_DATA_IMG_RE.match(low):
+        return match.group(0)
+    return "%s=%s%s" % (attr, quote, quote)
+
+
 def _strip_event_handlers(text):
     # S1/S2/P2: defense-in-depth removal of inline on* JS event handler
-    # attributes inside HTML tags without touching quoted attribute
-    # values or prose text.
+    # attributes inside HTML tags (including HTML5 attributes placed
+    # immediately after a closing quote without whitespace), without
+    # touching quoted attribute values or prose text.
     if "<" not in text or "on" not in text.lower():
         return text
+
+    def _clean_attr(am):
+        if am.group(1) is not None:
+            return am.group(0)
+        name = am.group(3)
+        if name and _HTML_ON_NAME_RE.match(name) and "=" in am.group(0):
+            return " " if am.group(2) else ""
+        return am.group(0)
 
     def _clean_tag(m):
         tag = m.group(0)
         if "on" not in tag.lower():
             return tag
-        return _HTML_ON_ATTR_RE.sub(
-            lambda am: "" if am.group(2) else am.group(0),
-            tag)
+        return _HTML_TAG_ATTR_RE.sub(_clean_attr, tag)
 
     return _HTML_ANY_TAG_RE.sub(_clean_tag, text)
 
@@ -1805,10 +1835,10 @@ def _md_html_sanitize(body):
     if "url" in low:
         text = _css_clean_urls(text)
     if "=" in text:
-        text = _MD_BAD_ATTRS_RE.sub(_eml_attr_clean, text)
+        text = _MD_BAD_ATTRS_RE.sub(_md_subres_clean, text)
     if any(k in low for k in _MD_SUBRES_HINTS):
         text = _MD_SUBRES_TAG_RE.sub(
-            lambda m: _MD_SUBRES_ATTR_RE.sub(_eml_attr_clean, m.group(0)),
+            lambda m: _MD_SUBRES_ATTR_RE.sub(_md_subres_clean, m.group(0)),
             text)
     if "<img" in low:
         text = _MD_IMG_TAG_RE.sub(
@@ -5786,8 +5816,11 @@ class TextRendererMixin:
         # 1.27.0: collapsible tree view + automatic pretty-print for
         # minified JSON/XML, with instant 1-click switch to syntax-highlighted
         # source/formatted text and safe bounded parsing.
+        fd = -1
         try:
-            st = os.stat(path)
+            open_flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0)
+            fd = os.open(path, open_flags)
+            st = os.fstat(fd)
             if not stat.S_ISREG(st.st_mode):
                 self._render_text(path)
                 return
@@ -5797,7 +5830,8 @@ class TextRendererMixin:
                                              _STRUCT_FILE_CAP))
                 self._render_text(path)
                 return
-            with open(path, "rb") as fh:
+            with os.fdopen(fd, "rb") as fh:
+                fd = -1
                 raw_bytes = fh.read(_STRUCT_FILE_CAP + 1)
             if len(raw_bytes) > _STRUCT_FILE_CAP:
                 self._render_text(path)
@@ -5805,6 +5839,12 @@ class TextRendererMixin:
         except Exception as e:
             self._hint(_("Could not read the file: %s") % e)
             return
+        finally:
+            if fd >= 0:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
 
         try:
             raw_text = raw_bytes.decode("utf-8-sig")
@@ -5859,23 +5899,21 @@ class TextRendererMixin:
 
         auto_formatted = _struct_is_minified(raw_text, fmt)
         pretty_text = None
+        source_truncated = False
         if auto_formatted:
             try:
                 if fmt == "json":
-                    pretty_text = json.dumps(
-                        parsed, indent=2, ensure_ascii=False)
+                    pretty_text, source_truncated = _struct_pretty_json_bounded(
+                        parsed, MAX_TEXT_BYTES)
                 elif fmt == "xml":
-                    pretty_text = _struct_pretty_xml(raw_bytes)
+                    pretty_text, source_truncated = _struct_pretty_xml_bounded(
+                        parsed, raw_bytes, MAX_TEXT_BYTES)
             except Exception as exc:
                 dbg("text/_render_structured_data: pretty-print failed: %s"
                     % exc)
                 auto_formatted = False
                 pretty_text = None
-        if pretty_text is not None and len(pretty_text) > MAX_TEXT_BYTES:
-            pretty_text = pretty_text[:MAX_TEXT_BYTES]
-            source_truncated = True
-        else:
-            source_truncated = False
+                source_truncated = False
 
         if pretty_text is not None:
             display_source = pretty_text
@@ -5966,11 +6004,14 @@ class TextRendererMixin:
             if obj is not None:
                 try:
                     if isinstance(obj, ElementTree.Element):
-                        return ElementTree.tostring(obj, encoding="unicode")
-                    return json.dumps(
-                        obj, indent=2, ensure_ascii=False, default=str)
+                        txt, _tr = _struct_pretty_xml_bounded(
+                            obj, b"", _STRUCT_COPY_JSON_CAP)
+                        return txt
+                    txt, _tr = _struct_pretty_json_bounded(
+                        obj, _STRUCT_COPY_JSON_CAP)
+                    return txt
                 except Exception:
-                    return str(obj)
+                    return str(obj)[:_STRUCT_COPY_JSON_CAP]
             return store.get_value(it, 1) or ""
 
         def _selected_iter():
@@ -6406,7 +6447,12 @@ _STRUCT_NODE_CAP = 10000             # max TreeStore entries
 _STRUCT_DEPTH_CAP = 64               # max nesting depth
 _STRUCT_VAL_CAP = 240                # max display chars per TreeView cell
 _STRUCT_COPY_SCALAR_CAP = 65536      # max scalar chars cached for clipboard
+_STRUCT_COPY_JSON_CAP = 512 * 1024   # max serialized chars on subtree copy
 _STRUCT_EXPAND_ALL_CAP = 500         # full expand threshold
+_YAML_MAX_DOCS = 64                  # max multi-document stream chunks
+_YAML_MAX_DEPTH = 64                 # max YAML nesting depth
+_YAML_MAX_EXPANDED_NODES = 100000    # anti-alias-bomb expanded node budget
+_YAML_BOUNDED_LOADER_CLS = None
 
 
 class _YamlFallbackNeeded(Exception):
@@ -6428,19 +6474,110 @@ def _struct_is_minified(raw, fmt):
     return False
 
 
+def _struct_pretty_json_bounded(obj, cap=MAX_TEXT_BYTES):
+    """Stream-format JSON with a hard output cap (prevents deep-indent OOM)."""
+    enc = json.JSONEncoder(indent=2, ensure_ascii=False, default=str)
+    chunks = []
+    total = 0
+    truncated = False
+    for piece in enc.iterencode(obj):
+        if total + len(piece) > cap:
+            rem = cap - total
+            if rem > 0:
+                chunks.append(piece[:rem])
+            truncated = True
+            break
+        chunks.append(piece)
+        total += len(piece)
+    return "".join(chunks), truncated
+
+
+def _xml_escape_text(text):
+    return (text.replace("&", "&amp;")
+                .replace("<", "&lt;")
+                .replace(">", "&gt;"))
+
+
+def _xml_escape_attr(val):
+    return _xml_escape_text(val).replace('"', "&quot;")
+
+
+def _struct_pretty_xml_bounded(root, raw_bytes=b"", cap=MAX_TEXT_BYTES):
+    """Iterative, output-capped XML pretty-printer (prevents deep-indent OOM)."""
+    chunks = []
+    total = 0
+    truncated = False
+
+    def _emit(part):
+        nonlocal total, truncated
+        if truncated or not part:
+            return not truncated
+        if total + len(part) > cap:
+            rem = cap - total
+            if rem > 0:
+                chunks.append(part[:rem])
+                total += rem
+            truncated = True
+            return False
+        chunks.append(part)
+        total += len(part)
+        return True
+
+    if raw_bytes:
+        head = raw_bytes[:120].lstrip()
+        if head.startswith(b"<?xml"):
+            end = head.find(b"?>")
+            if end > 0:
+                decl = head[:end + 2].decode("utf-8", "replace")
+                _emit(decl + "\n")
+
+    # Iterative DFS stack: ("open", elem, depth, ns_declared) | ("close", tag, depth)
+    stack = [("open", root, 0)]
+    while stack and not truncated:
+        item = stack.pop()
+        kind = item[0]
+        if kind == "close":
+            tag_name, depth = item[1], item[2]
+            indent = "  " * min(depth, _STRUCT_DEPTH_CAP)
+            _emit("%s</%s>\n" % (indent, tag_name))
+            continue
+
+        elem, depth = item[1], item[2]
+        local_tag, ns_uri = _xml_split_tag(elem.tag)
+        indent = "  " * min(depth, _STRUCT_DEPTH_CAP)
+        attrs = []
+        if ns_uri and depth == 0:
+            attrs.append('xmlns="%s"' % _xml_escape_attr(ns_uri))
+        for ak, av in (elem.attrib or {}).items():
+            ak_local, _ = _xml_split_tag(ak)
+            attrs.append('%s="%s"' % (ak_local, _xml_escape_attr(str(av))))
+        attr_str = (" " + " ".join(attrs)) if attrs else ""
+        children = list(elem)
+        text = (elem.text or "").strip()
+
+        if not children:
+            if text:
+                _emit("%s<%s%s>%s</%s>\n" % (
+                    indent, local_tag, attr_str, _xml_escape_text(text),
+                    local_tag))
+            else:
+                _emit("%s<%s%s />\n" % (indent, local_tag, attr_str))
+            continue
+
+        _emit("%s<%s%s>\n" % (indent, local_tag, attr_str))
+        if text:
+            c_ind = "  " * min(depth + 1, _STRUCT_DEPTH_CAP)
+            _emit("%s%s\n" % (c_ind, _xml_escape_text(text)))
+        stack.append(("close", local_tag, depth))
+        for ch in reversed(children):
+            stack.append(("open", ch, depth + 1))
+
+    return "".join(chunks).rstrip("\n"), truncated
+
+
 def _struct_pretty_xml(raw_bytes):
     root = ElementTree.fromstring(raw_bytes)
-    indent_fn = getattr(ElementTree, "indent", None)
-    if indent_fn is not None:
-        indent_fn(root, space="  ")
-    out = ElementTree.tostring(root, encoding="unicode")
-    head = raw_bytes[:120].lstrip()
-    if head.startswith(b"<?xml"):
-        end = head.find(b"?>")
-        if end > 0:
-            decl = head[:end + 2].decode("utf-8", "replace")
-            if not out.startswith("<?xml"):
-                out = decl + "\n" + out
+    out, _tr = _struct_pretty_xml_bounded(root, raw_bytes, MAX_TEXT_BYTES)
     return out
 
 
@@ -6646,10 +6783,81 @@ def _struct_populate_xml(store, parent, elem, path_prefix, counter,
             depth + 1, sibling_suffix=sfx)
 
 
+def _struct_yaml_loader():
+    """Build a bounded PyYAML SafeLoader blocking alias bombs, cycles and deep trees."""
+    global _YAML_BOUNDED_LOADER_CLS
+    if _YAML_BOUNDED_LOADER_CLS is not None:
+        return _YAML_BOUNDED_LOADER_CLS
+    if not HAVE_YAML or _YAML_MOD is None:
+        return None
+    alias_ev_cls = getattr(_YAML_MOD, "AliasEvent", None)
+    base_cls = getattr(_YAML_MOD, "SafeLoader", None)
+    if base_cls is None:
+        return None
+
+    class _BoundedSafeLoader(base_cls):
+        def __init__(self, stream):
+            super().__init__(stream)
+            self._pvw_depth = 0
+            self._pvw_expanded = 0
+            self._pvw_active_anchors = set()
+            self._pvw_anchor_weights = {}
+
+        def compose_node(self, parent, index):
+            if alias_ev_cls is not None and self.check_event(alias_ev_cls):
+                ev = self.get_event()
+                anchor = ev.anchor
+                if anchor not in self.anchors:
+                    raise ValueError("Undefined YAML alias: %s" % anchor)
+                if anchor in self._pvw_active_anchors:
+                    raise ValueError("Cyclic YAML alias rejected")
+                w = self._pvw_anchor_weights.get(anchor, 1)
+                self._pvw_expanded += w
+                if self._pvw_expanded > _YAML_MAX_EXPANDED_NODES:
+                    raise ValueError("YAML alias expansion limit exceeded")
+                return self.anchors[anchor]
+
+            self._pvw_depth += 1
+            if self._pvw_depth > _YAML_MAX_DEPTH:
+                raise ValueError("YAML nesting depth exceeded")
+            self._pvw_expanded += 1
+            if self._pvw_expanded > _YAML_MAX_EXPANDED_NODES:
+                raise ValueError("YAML node limit exceeded")
+
+            ev = self.peek_event()
+            anchor = getattr(ev, "anchor", None)
+            start_weight = self._pvw_expanded - 1
+            if anchor is not None:
+                self._pvw_active_anchors.add(anchor)
+            try:
+                node = super().compose_node(parent, index)
+            finally:
+                self._pvw_depth -= 1
+                if anchor is not None:
+                    self._pvw_active_anchors.discard(anchor)
+                    self._pvw_anchor_weights[anchor] = max(
+                        1, self._pvw_expanded - start_weight)
+            return node
+
+    _YAML_BOUNDED_LOADER_CLS = _BoundedSafeLoader
+    return _BoundedSafeLoader
+
+
 def _struct_parse_yaml(raw):
-    """Parse YAML via PyYAML safe_load_all when installed, else basic fallback."""
+    """Parse YAML via bounded PyYAML SafeLoader when installed, else basic fallback."""
     if HAVE_YAML and _YAML_MOD is not None:
-        docs = [d for d in _YAML_MOD.safe_load_all(raw) if d is not None]
+        loader_cls = _struct_yaml_loader()
+        if loader_cls is not None:
+            stream = _YAML_MOD.load_all(raw, Loader=loader_cls)
+        else:
+            stream = _YAML_MOD.safe_load_all(raw)
+        docs = []
+        for d in stream:
+            if d is None:
+                continue
+            if len(docs) >= _YAML_MAX_DOCS:
+                raise ValueError("YAML document count limit exceeded")
+            docs.append(d)
         if not docs:
             return {}
         if len(docs) == 1:
@@ -6831,6 +7039,8 @@ def _yaml_parse_basic(raw):
         cur.append(ln)
     if cur:
         doc_chunks.append(cur)
+    if len(doc_chunks) > _YAML_MAX_DOCS:
+        raise _YamlFallbackNeeded("too many YAML documents")
 
     docs = []
     for chunk in doc_chunks:
@@ -6970,7 +7180,7 @@ def _yaml_parse_block(lines, idx, expected_indent, depth):
     return _yaml_parse_scalar(txt), idx + 1
 
 
-PREVIEWER_VERSION = "1.28.1"
+PREVIEWER_VERSION = "1.28.2"
 dbg("previewer_render_text %s loaded (F31: text/markdown/EML/e-book/font; "
     "F7: vCard contact card; F44: syntax highlighting via source_path; "
     "F8: CSV table; F6: SQLite overview; F52: ICS events; "

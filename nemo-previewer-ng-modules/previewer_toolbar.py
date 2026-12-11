@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """
 nemo-previewer-ng
-previewer_toolbar.py – Version 1.28.1
+previewer_toolbar.py – Version 1.28.2
 
 Panel toolbar and settings window: action bar, preview toggle,
 Ctrl+Alt+P shortcut and all preference widgets.
@@ -862,7 +862,8 @@ class PreviewToolbarMixin:
             return False, False
         fd = -1
         try:
-            open_flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0)
+            open_flags = (os.O_RDONLY | getattr(os, "O_NONBLOCK", 0)
+                          | getattr(os, "O_NOFOLLOW", 0))
             fd = os.open(path, open_flags)
             st = os.fstat(fd)
             if not stat.S_ISREG(st.st_mode):
@@ -900,7 +901,8 @@ class PreviewToolbarMixin:
             return
         fd = -1
         try:
-            open_flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0)
+            open_flags = (os.O_RDONLY | getattr(os, "O_NONBLOCK", 0)
+                          | getattr(os, "O_NOFOLLOW", 0))
             fd = os.open(path, open_flags)
             st = os.fstat(fd)
             if not stat.S_ISREG(st.st_mode):
@@ -1149,8 +1151,7 @@ class PreviewToolbarMixin:
             self._open_settings_aux()
             return
         try:
-            dest = self._archive_target_path(path, target)
-            shutil.move(path, dest)
+            dest = self._archive_move_safe(path, target)
             dbg("toolbar/_on_archive_clicked: %s -> %s" % (path, dest))
             # The file is gone – clear the preview; Nemo drops the
             # row on its own via its file monitor.
@@ -1166,18 +1167,103 @@ class PreviewToolbarMixin:
                 dbg("toolbar/_on_archive_clicked hint: suppressed: %s" % e2)
 
     def _archive_target_path(self, path, target_dir):
-        # F81: never overwrite – numeric suffix when it exists.
+        # F81/S4: never overwrite existing files or dangling symlinks –
+        # use lexists() and append a bounded numeric suffix.
         base = os.path.basename(path)
+        if not base or base in (".", "..") or "/" in base or "\x00" in base:
+            raise ValueError("invalid archive filename")
         dest = os.path.join(target_dir, base)
-        if not os.path.exists(dest):
+        if not os.path.lexists(dest):
             return dest
         root, ext = os.path.splitext(base)
-        n = 2
-        while os.path.exists(dest):
-            dest = os.path.join(target_dir,
-                                "%s-%d%s" % (root, n, ext))
-            n += 1
-        return dest
+        for n in range(2, 10002):
+            cand = os.path.join(target_dir, "%s-%d%s" % (root, n, ext))
+            if not os.path.lexists(cand):
+                return cand
+        raise FileExistsError("too many archive collisions")
+
+    def _archive_move_safe(self, path, target_dir):
+        # F81/S4: atomic, symlink-safe move that never follows a symlink
+        # at dest and never overwrites an existing target.
+        st = os.lstat(path)
+        is_link = stat.S_ISLNK(st.st_mode)
+        if not is_link and not stat.S_ISREG(st.st_mode):
+            raise ValueError("only regular files or symlinks can be archived")
+        link_target = os.readlink(path) if is_link else None
+        for _attempt in range(64):
+            dest = self._archive_target_path(path, target_dir)
+            if is_link:
+                try:
+                    os.symlink(link_target, dest)
+                except FileExistsError:
+                    continue
+                try:
+                    os.unlink(path)
+                except Exception:
+                    try:
+                        os.unlink(dest)
+                    except OSError:
+                        pass
+                    raise
+                return dest
+
+            # Same-filesystem atomic move without overwrite (os.link
+            # fails with FileExistsError on existing files or symlinks).
+            try:
+                os.link(path, dest)
+                os.unlink(path)
+                return dest
+            except FileExistsError:
+                continue
+            except OSError:
+                # Cross-filesystem or filesystem without hardlinks
+                # (FAT/exFAT/SMB): copy via O_CREAT|O_EXCL|O_NOFOLLOW.
+                pass
+
+            src_fd = -1
+            dst_fd = -1
+            created = False
+            try:
+                src_flags = (os.O_RDONLY | getattr(os, "O_NONBLOCK", 0)
+                             | getattr(os, "O_NOFOLLOW", 0))
+                src_fd = os.open(path, src_flags)
+                src_st = os.fstat(src_fd)
+                if not stat.S_ISREG(src_st.st_mode):
+                    raise ValueError("source is not a regular file")
+                dst_flags = (os.O_WRONLY | os.O_CREAT | os.O_EXCL
+                             | getattr(os, "O_NOFOLLOW", 0))
+                try:
+                    dst_fd = os.open(dest, dst_flags, 0o600)
+                except FileExistsError:
+                    continue
+                created = True
+                with os.fdopen(src_fd, "rb") as sfh:
+                    src_fd = -1
+                    with os.fdopen(dst_fd, "wb") as dfh:
+                        dst_fd = -1
+                        shutil.copyfileobj(sfh, dfh, 65536)
+                        dfh.flush()
+                try:
+                    shutil.copystat(path, dest, follow_symlinks=False)
+                except OSError:
+                    pass
+                os.unlink(path)
+                return dest
+            except Exception:
+                if created:
+                    try:
+                        os.unlink(dest)
+                    except OSError:
+                        pass
+                raise
+            finally:
+                for fd in (src_fd, dst_fd):
+                    if fd >= 0:
+                        try:
+                            os.close(fd)
+                        except OSError:
+                            pass
+        raise FileExistsError("could not allocate unique archive target")
 
     # → REF TB-ARCHIVE-1
     def _update_archive_button(self):
@@ -1198,7 +1284,7 @@ class PreviewToolbarMixin:
             self._btn_archive.hide()
 
 
-PREVIEWER_VERSION = "1.28.1"
+PREVIEWER_VERSION = "1.28.2"
 dbg("previewer_toolbar %s loaded (F29: action bar, settings dialog, "
     "Ctrl+Alt+P shortcut as its own mixin)"
     % PREVIEWER_VERSION)
