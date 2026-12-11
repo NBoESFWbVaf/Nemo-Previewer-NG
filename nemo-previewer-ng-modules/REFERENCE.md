@@ -356,74 +356,74 @@ Fetches window._previewer_state, or creates PanelState(window), attaches destroy
 Returns the Nemo plugin name and translated description string in Nemo's 'name:::desc:::' format.
 ```
 
-### ENT-DOC-33 – Docstring: \_prune\_toggle\_btns
+### ENT-DOC-33 – Docstring: get\_active\_view / \_find\_toggle\_in / \_all\_live\_toggles
 
 - **Module:** previewer.py
-- **Location:** `PanelState._prune_toggle_btns(self)`
-- **Reason:** 1.28.3 Dual-Pane – removes destroyed or detached toolbar toggle entries.
+- **Location:** `PanelState.get_active_view`, `PanelState._find_toggle_in`, `PanelState._all_live_toggles`
+- **Reason:** 1.28.4 Dual-Pane – zero-refcount resolution of the active NemoView and live toolbar toggle buttons.
 
 ```text
-Drops any toggle_btns entries whose host toolbar or button is in destruction or detached and refreshes self.toggle_btn.
+Resolves the active NemoView (by integer view_key) and live preview toggle buttons (by widget name 'previewer-toggle-btn') on demand without retaining strong Python references to Nemo's transient widgets.
 ```
 
-### ENT-DOC-34 – Docstring: \_find\_target\_toolbars
+### ENT-DOC-34 – Docstring: \_find\_target\_toolbars / \_schedule\_toolbar\_sync
 
 - **Module:** previewer.py
-- **Location:** `PanelState._find_target_toolbars(self)`
-- **Reason:** 1.28.3 Dual-Pane – discovers every live NemoToolbar across panes.
+- **Location:** `PanelState._find_target_toolbars(self)`, `PanelState._schedule_toolbar_sync(self)`
+- **Reason:** 1.28.4 Dual-Pane – discovers attached NemoToolbars and defers toolbar mutation to idle.
 
 ```text
-Scans self.window (excluding aux_shell and destroying widgets) and returns all live Nemo main Gtk.Toolbar widgets so both left and right F3 panes receive a toggle button.
+Scans self.window for attached, live Nemo main Gtk.Toolbar widgets and coalesces toolbar toggle installation/sync onto GLib.idle_add so set-focus and destroy handlers never mutate NemoToolbar synchronously.
 ```
 
-### ENT-DOC-35 – Docstring: \_register\_existing\_toggle
+### ENT-DOC-35 – Docstring: \_sync\_single\_toggle / \_on\_toolbar\_toggle\_cb
 
 - **Module:** previewer.py
-- **Location:** `PanelState._register_existing_toggle(self, host, btn)`
-- **Reason:** 1.28.3 Dual-Pane – re-adopts an already attached toolbar toggle button.
+- **Location:** `PanelState._sync_single_toggle(self, btn)`, `_on_toolbar_toggle_cb(btn, st_ref)`
+- **Reason:** 1.28.4 Dual-Pane – cycle-free toggle button state synchronization.
 
 ```text
-Registers an existing attached toggle button under self.toggle_btns[host] and syncs its active state to aux_shell visibility without re-triggering toggled.
+Syncs an existing toolbar toggle button to aux_shell visibility under _syncing_toggle and routes toggled events through a weakref-based module callback without holding strong refs to PanelState or the host toolbar.
 ```
 
-### ENT-DOC-36 – Docstring: \_on\_toggle\_btn\_destroyed / \_on\_toggle\_host\_destroyed
+### ENT-DOC-36 – Docstring: \_on\_keyed\_widget\_destroyed / \_hook\_key\_cleanup
 
 - **Module:** previewer.py
-- **Location:** `PanelState._on_toggle_btn_destroyed`, `PanelState._on_toggle_host_destroyed`
-- **Reason:** 1.28.3 Dual-Pane – cleans up toolbar toggle references when a pane closes.
+- **Location:** `_on_keyed_widget_destroyed`, `_hook_key_cleanup` (module level)
+- **Reason:** 1.28.4 Dual-Pane – zero-refcount destroy cleanup for integer-keyed widget caches.
 
 ```text
-Removes closed or destroyed host toolbars and toggle buttons from self.toggle_btns and clears host._previewer_toggle.
+Hooks a one-time weakref destroy callback on a slot, pane or crowbar widget (tracked by integer key in st._cleanup_hooked) to purge its slot_dirs/pane_dirs/crowbar_dirs entry before the C memory address can be reused.
 ```
 
 ### ENT-DOC-37 – Docstring: \_cache\_slot\_pane\_dir
 
 - **Module:** previewer.py
 - **Location:** `_cache_slot_pane_dir(st, slot, pane, dir_path)` (module level)
-- **Reason:** 1.28.3 Dual-Pane – destroy-safe slot/pane directory caching.
+- **Reason:** 1.28.4 Dual-Pane – zero-refcount slot/pane directory caching.
 
 ```text
-Stores dir_path in st.slot_dirs and st.pane_dirs for live attached widgets and attaches one-time destroy cleanup handlers so closed panes never pin dead widgets.
+Stores dir_path in st.slot_dirs and st.pane_dirs keyed by integer widget_key() with one-time weakref destroy cleanup so closed panes never pin C widgets.
 ```
 
-### ENT-DOC-38 – Docstring: \_live\_tracked\_views
+### ENT-DOC-38 – Docstring: \_on\_view\_signal\_cb / \_handle\_view\_signal / \_enclosing\_live\_view
 
 - **Module:** previewer.py
-- **Location:** `_live_tracked_views(st)` (module level)
-- **Reason:** 1.28.3 Dual-Pane – filters st.tracked_views to live views only.
+- **Location:** `_on_view_signal_cb`, `_handle_view_signal`, `_enclosing_live_view` (module level)
+- **Reason:** 1.28.4 Dual-Pane – cycle-free view selection signal dispatch and O(depth) focus lookup.
 
 ```text
-Returns only those tracked NemoView widgets currently passing is_widget_alive(), avoiding access to views mid-destruction.
+Dispatches selection signals via weakref(st) + integer v_key without capturing Nemo widgets in closures, and walks parent pointers from a focused widget up to its enclosing live NemoView.
 ```
 
-### ENT-DOC-39 – Docstring: \_untrack\_view / \_on\_view\_destroyed
+### ENT-DOC-39 – Docstring: \_on\_view\_destroyed
 
 - **Module:** previewer.py
-- **Location:** `_untrack_view(st, view)`, `_on_view_destroyed(view, st)` (module level)
-- **Reason:** 1.28.3 Dual-Pane – immediate teardown when a pane's NemoView is destroyed.
+- **Location:** `_on_view_destroyed(view, st_ref, v_key)` (module level)
+- **Reason:** 1.28.4 Dual-Pane – immediate, re-entrancy-safe key teardown when a pane's NemoView is destroyed.
 
 ```text
-Disconnects all handlers for a closing or vanished NemoView, clears st.view if it matched, updates the pane indicator, and schedules an idle refresh for remaining panes.
+Purges v_key from tracked_view_keys/tracked_obj_keys, clears st.view_key if matching, and defers UI refresh to idle without touching Nemo widgets synchronously inside destroy.
 ```
 
 ---
@@ -1677,14 +1677,14 @@ Calls _vtable_selection_info(view), logs unexpected errors once, and returns (fi
 Calls wild-call-guarded NemoFileInfo.is_gone() on a validated NemoFile pointer and returns True when the file object is already gone.
 ```
 
-### SEL-DOC-40 – Docstring: is\_widget\_attached / is\_widget\_alive
+### SEL-DOC-40 – Docstring: widget\_key / is\_widget\_attached / is\_widget\_alive
 
 - **Module:** previewer\_select.py
-- **Location:** `is\_widget\_attached`, `is\_widget\_alive` (module level)
-- **Reason:** 1.28.3 – central GTK widget liveness guards against in-destruction access.
+- **Location:** `widget\_key`, `is\_widget\_attached`, `is\_widget\_alive` (module level)
+- **Reason:** 1.28.3/1.28.4 – zero-refcount widget identity key and strict live-window attachment guards.
 
 ```text
-is_widget_attached verifies a parented Gtk.Widget is not in destruction; is_widget_alive additionally requires get_mapped() and get_realized().
+widget_key returns a zero-refcount integer identity key (C pointer or id); is_widget_attached verifies a parented Gtk.Widget is not in destruction and sits under a live Gtk.Window toplevel; is_widget_alive additionally requires get_mapped() and get_realized().
 ```
 
 ---

@@ -9,6 +9,15 @@ All notable changes to the Nemo Previewer are documented in this file. Format: [
 - Repo cleanup (user decision): the flat module copies in the repository root are gone – the seven `previewer_*.py` modules, `REFERENCE.md` and `po/de.po` live only in the subfolder `nemo-previewer-modules/`, as in the 1.0.0 release tree. The root keeps the entry point `previewer.py`, the docs and the pot file. The INSTALL copy steps now source the modules and the translation catalog from the subfolder (they had referenced root paths that the 1.0.0 tree no longer had). No code change, no version bump – the deployment layout is untouched.
 - Repo cleanup (user decision, follow-up): the two unused duplicate copies `previewer_render_select.py` and `previewer_render_util.py` in `nemo-previewer-modules/` are gone. They were byte-identical leftovers of the module-split era, imported by nothing (the code imports `previewer_select` and `previewer_util`); both were verified byte-identical to the current 1.19.3 modules immediately before deletion, so nothing newer was lost. The real modules are untouched. No code change, no version bump – the deployment layout is untouched.
 
+## \[1.28.4\] – 2026-12-11
+
+### Fixed
+
+- Fixed fatal `nemo_window_get_active_slot: assertion failed: (NEMO_IS_WINDOW (window))` crash after closing the second Dual-Pane (F3) and pressing F5 (`previewer.py`, `previewer_select.py`, `previewer_panel.py`, `previewer_render_media.py`):
+  - **Eliminated all strong Python references, C↔Python reference cycles, and custom Python attributes on Nemo's transient widgets:** Replaced widget-keyed dicts (`tracked_views`, `slot_dirs`, `pane_dirs`, `crowbar_dirs`, `toggle_btns`), `st.view`, `_previewer_*` custom attributes, and widget-capturing signal lambdas with zero-refcount integer pointer keys (`widget_key()`), widget-name toggle lookup (`previewer-toggle-btn`), and cycle-free module-level `weakref` callbacks. When Nemo closes an F3 pane via `gtk_container_remove()`, `NemoWindowPane`, `NemoWindowSlot`, `NemoView`, and its `NemoToolbar`/`GtkToolbar` now drop to refcount 0 and dispose cleanly instead of surviving as detached zombies with `window == NULL`.
+  - **Deferred toolbar sync out of `set-focus` and `destroy`:** Removed synchronous `_install_toolbar_toggle()` and `translate_coordinates()` calls from `_on_window_focus` and `_on_view_destroyed`; toolbar synchronization now runs coalesced via `_schedule_toolbar_sync()` at GLib idle.
+  - **Guarded `_reconcile()` and `is_widget_attached()`:** Prevented `_reconcile()` from detaching/re-parenting `content_paned` once `st.hpaned` is attached with a live `child1`, strengthened `is_widget_attached()` to require a live `Gtk.Window` toplevel (rejecting widgets inside a detached `NemoWindowPane`), and cleared `PreviewPanel._window` on panel destroy.
+
 ## \[1.28.3\] – 2026-12-11
 
 ### Fixed

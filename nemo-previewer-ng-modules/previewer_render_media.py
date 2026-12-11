@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """
 nemo-previewer-ng
-previewer_render_media.py – Version 1.28.3
+previewer_render_media.py – Version 1.28.4
 
 Media renderers: images and SVG (EXIF-aware), audio with player
 and seek bar, video info tiles.
@@ -2801,7 +2801,9 @@ class MediaRendererMixin:
             # first so Dauerplay advances the row in the active pane even
             # when both panes show the same folder.
             own_st = getattr(own_win, "_previewer_state", None)
-            active_nv = getattr(own_st, "view", None)
+            _get_active = getattr(own_st, "get_active_view", None)
+            active_nv = (_get_active() if callable(_get_active)
+                         else getattr(own_st, "view", None))
             if (active_nv is not None
                     and not getattr(own_st, "destroyed", False)):
                 try:
@@ -3031,7 +3033,7 @@ class MediaRendererMixin:
         return btn
 
 
-PREVIEWER_VERSION = "1.28.3"
+PREVIEWER_VERSION = "1.28.4"
 dbg("previewer_render_media %s loaded (F31: image/SVG/audio/video "
     "renderer; F79: Dauerplay toggle; R9/B7 discipline and caps stay)"
     % PREVIEWER_VERSION)

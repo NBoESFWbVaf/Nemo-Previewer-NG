@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """
 nemo-previewer-ng
-previewer_select.py – Version 1.28.3
+previewer_select.py – Version 1.28.4
 
 Selection detection: reads the currently selected file from the
 Nemo view via selection signals, vtable access and GTK/ATK
@@ -42,6 +42,7 @@ _ATK_NODE_BUDGET = 1200
 # non-empty selection on this Nemo build & view class (→ REF SEL-DOC-19).
 _PROVEN_SOURCE = {}
 _VTABLE_PROVEN_VIEWS = set()
+_TREE_DIAG_DONE_KEYS = set()
 
 
 def _pycapsule_funcs():
@@ -630,20 +631,37 @@ def is_nemo_view(w):
 
 # --- Dual-Pane (F3) view discovery & active-pane resolution (1.28.0) ------
 
+def widget_key(obj):
+    """Return a zero-refcount integer identity key for a GObject/widget."""
+    if obj is None:
+        return 0
+    ptr = _gobject_pointer(obj)
+    if ptr:
+        return ptr
+    return id(obj)
+
+
 def is_widget_attached(widget):
-    """Return True if widget is a live, parented Gtk.Widget not in destruction."""
+    """Return True if widget is live, parented under a live Gtk.Window and not destroying."""
     if widget is None or not isinstance(widget, Gtk.Widget):
         return False
     try:
         if widget.in_destruction():
             return False
-        return widget.get_parent() is not None
+        if widget.get_parent() is None:
+            return False
+        top = widget.get_toplevel()
+        if top is None or not isinstance(top, Gtk.Window):
+            return False
+        if top.in_destruction():
+            return False
+        return True
     except Exception:
         return False
 
 
 def is_widget_alive(widget):
-    """Return True if widget is mapped, realized, parented and not in destruction."""
+    """Return True if widget is mapped, realized, attached to a live window and not destroying."""
     if not is_widget_attached(widget):
         return False
     try:
@@ -783,7 +801,7 @@ def find_views(window):
     return views
 
 
-def find_active_view(window, current_view=None, views=None):
+def find_active_view(window, current_view=None, views=None, current_view_key=0):
     """Resolve the active NemoView (supports single-pane and F3 dual-pane)."""
     if views is None:
         views = find_views(window)
@@ -821,6 +839,10 @@ def find_active_view(window, current_view=None, views=None):
     # 3. Sticky active view (keeps active pane when focus is in preview panel).
     if current_view is not None and is_widget_alive(current_view) and current_view in views:
         return current_view
+    if current_view_key:
+        for v in views:
+            if widget_key(v) == current_view_key:
+                return v
 
     return views[0]
 
@@ -1189,10 +1211,13 @@ class SelectionReader:
                     tsel = w.get_selection()
                     model, paths = tsel.get_selected_rows()
                     # Log the actual GTK selection/model shape once per widget
-                    # class; useful when Nemo emits a signal but rows stay empty.
-                    marker = "_previewer_tree_diag_done"
-                    if not getattr(w, marker, False):
-                        setattr(w, marker, True)
+                    # (keyed by integer pointer so no Python attribute/toggle-ref
+                    # is ever attached to Nemo's C GtkTreeView).
+                    w_key = widget_key(w)
+                    if w_key and w_key not in _TREE_DIAG_DONE_KEYS:
+                        if len(_TREE_DIAG_DONE_KEYS) >= 256:
+                            _TREE_DIAG_DONE_KEYS.clear()
+                        _TREE_DIAG_DONE_KEYS.add(w_key)
                         try:
                             ncols = model.get_n_columns() if model is not None else -1
                             nrows = model.iter_n_children(None) if model is not None else -1
@@ -1230,5 +1255,5 @@ class SelectionReader:
 
 
 # Version: checked at load time by the entry point (previewer.py).
-PREVIEWER_VERSION = "1.28.3"
+PREVIEWER_VERSION = "1.28.4"
 dbg("previewer_select %s loaded" % PREVIEWER_VERSION)
