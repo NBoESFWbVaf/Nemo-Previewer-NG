@@ -2,10 +2,11 @@
 # -*- coding: utf-8 -*-
 """
 nemo-previewer-ng
-previewer_render_text.py – Version 1.26.1
+previewer_render_text.py – Version 1.27.0
 
-Text renderers: plain text and source code, Markdown, e-mail,
-e-books, vCards and the font waterfall preview.
+Text renderers: plain text and source code, structured data
+(JSON/YAML/XML/TOML), Markdown, e-mail, e-books, vCards and the font
+waterfall preview.
 """
 
 import os
@@ -16,9 +17,11 @@ import base64
 import csv
 import ctypes
 import ctypes.util
+import datetime
 import hashlib
 import html
 import io
+import json
 import shutil
 import sqlite3
 import stat
@@ -138,6 +141,25 @@ try:
 except Exception as e:
     dbg("text/module-level: pygments missing (%s) - code blocks "
         "stay plain" % e)
+
+# 1.27.0: optional TOML / YAML parsers for structured data preview.
+# tomllib is in the Python 3.11+ standard library; tomli covers 3.8–3.10.
+_TOML_MOD = None
+try:
+    import tomllib as _TOML_MOD
+except Exception:
+    try:
+        import tomli as _TOML_MOD
+    except Exception:
+        _TOML_MOD = None
+
+HAVE_YAML = False
+_YAML_MOD = None
+try:
+    import yaml as _YAML_MOD
+    HAVE_YAML = True
+except Exception:
+    _YAML_MOD = None
 
 # Built once per process. The "gfm-like" preset needs linkify-it-py;
 # without it the commonmark preset plus the built-in table and
@@ -5705,6 +5727,525 @@ class TextRendererMixin:
                       _("Preview trimmed (max. %d tables).")
                       % _SQLITE_TABLE_CAP)
 
+    # --- Structured data preview (JSON / YAML / XML / TOML, 1.27.0) --------
+
+    def _struct_flash_status(self, msg):
+        lbl = getattr(self, "_struct_status_lbl", None)
+        if lbl is None:
+            return
+        if getattr(self, "_struct_status_timer", 0):
+            try:
+                GLib.source_remove(self._struct_status_timer)
+            except Exception:
+                pass
+            self._struct_status_timer = 0
+        lbl.set_text(msg)
+        lbl.show()
+
+        def _hide():
+            self._struct_status_timer = 0
+            cur = getattr(self, "_struct_status_lbl", None)
+            if cur is not None:
+                cur.hide()
+            return False
+
+        self._struct_status_timer = GLib.timeout_add(1600, _hide)
+
+    def _struct_copy_to_clipboard(self, text, primary=False):
+        if not text:
+            self._struct_flash_status(_("No text"))
+            return False
+        try:
+            clip = Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD)
+            clip.set_text(text, -1)
+            if primary:
+                prim = Gtk.Clipboard.get(Gdk.SELECTION_PRIMARY)
+                prim.set_text(text, -1)
+        except Exception as e:
+            dbg("text/_struct_copy_to_clipboard: suppressed: %s" % e)
+            return False
+        self._struct_flash_status(_("Copied"))
+        return True
+
+    def _make_struct_hdr_btn(self, icon_names, fallback, tooltip, callback):
+        btn = Gtk.Button()
+        img = Gtk.Image.new_from_icon_name(
+            pick_icon(icon_names, fallback), Gtk.IconSize.MENU)
+        img.show()
+        btn.add(img)
+        btn.set_relief(Gtk.ReliefStyle.NONE)
+        btn.set_tooltip_text(tooltip)
+        try:
+            btn.set_can_focus(False)
+        except Exception:
+            pass
+        btn.connect("clicked", callback)
+        return btn
+
+    def _render_structured_data(self, path, fmt):
+        # 1.27.0: collapsible tree view + automatic pretty-print for
+        # minified JSON/XML, with instant 1-click switch to syntax-highlighted
+        # source/formatted text and safe bounded parsing.
+        try:
+            st = os.stat(path)
+            if not stat.S_ISREG(st.st_mode):
+                self._render_text(path)
+                return
+            if st.st_size > _STRUCT_FILE_CAP:
+                dbg("text/_render_structured_data: %s exceeds %d B cap - "
+                    "plain text fallback" % (os.path.basename(path),
+                                             _STRUCT_FILE_CAP))
+                self._render_text(path)
+                return
+            with open(path, "rb") as fh:
+                raw_bytes = fh.read(_STRUCT_FILE_CAP + 1)
+            if len(raw_bytes) > _STRUCT_FILE_CAP:
+                self._render_text(path)
+                return
+        except Exception as e:
+            self._hint(_("Could not read the file: %s") % e)
+            return
+
+        try:
+            raw_text = raw_bytes.decode("utf-8-sig")
+        except UnicodeDecodeError:
+            try:
+                raw_text = raw_bytes.decode("latin-1")
+            except Exception:
+                self._render_text(path)
+                return
+
+        if not raw_text.strip():
+            self._render_text(path)
+            return
+
+        parsed = None
+        is_xml = (fmt == "xml")
+        try:
+            if fmt == "json":
+                parsed = json.loads(raw_text)
+            elif fmt == "toml":
+                if _TOML_MOD is None:
+                    self._render_text(path)
+                    return
+                parsed = _TOML_MOD.loads(raw_text)
+            elif fmt == "xml":
+                if _xml_dtd_rejected(raw_bytes, path):
+                    self._render_text(path)
+                    pack_hint(
+                        self._content,
+                        _("XML document type declarations are blocked for "
+                          "security – showing source text."))
+                    return
+                parsed = ElementTree.fromstring(raw_bytes)
+            elif fmt == "yaml":
+                parsed = _struct_parse_yaml(raw_text)
+            else:
+                self._render_text(path)
+                return
+        except _YamlFallbackNeeded as exc:
+            dbg("text/_render_structured_data: %s YAML fallback (%s)"
+                % (os.path.basename(path), exc))
+            self._render_text(path)
+            return
+        except Exception as exc:
+            dbg("text/_render_structured_data: %s parse error (%s) - "
+                "plain text fallback" % (os.path.basename(path), exc))
+            self._render_text(path)
+            pack_hint(
+                self._content,
+                _("Could not parse %s – showing plain text.") % fmt.upper())
+            return
+
+        auto_formatted = _struct_is_minified(raw_text, fmt)
+        pretty_text = None
+        if auto_formatted:
+            try:
+                if fmt == "json":
+                    pretty_text = json.dumps(
+                        parsed, indent=2, ensure_ascii=False)
+                elif fmt == "xml":
+                    pretty_text = _struct_pretty_xml(raw_bytes)
+            except Exception as exc:
+                dbg("text/_render_structured_data: pretty-print failed: %s"
+                    % exc)
+                auto_formatted = False
+                pretty_text = None
+        if pretty_text is not None and len(pretty_text) > MAX_TEXT_BYTES:
+            pretty_text = pretty_text[:MAX_TEXT_BYTES]
+            source_truncated = True
+        else:
+            source_truncated = False
+
+        if pretty_text is not None:
+            display_source = pretty_text
+        else:
+            if len(raw_text) > MAX_TEXT_BYTES:
+                display_source = raw_text[:MAX_TEXT_BYTES]
+                source_truncated = True
+            else:
+                display_source = raw_text
+
+        # Build compact header bar: [Tree | Pretty-Print/Source] ... [Expand][Collapse][Copy]
+        hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
+
+        switcher = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=0)
+        switcher.get_style_context().add_class("linked")
+
+        btn_tree = Gtk.ToggleButton(label=_("Tree"))
+        btn_source = Gtk.ToggleButton(
+            label=_("Pretty-Print") if auto_formatted else _("Source"))
+        for b in (btn_tree, btn_source):
+            try:
+                b.set_can_focus(False)
+            except Exception:
+                pass
+        switcher.pack_start(btn_tree, False, False, 0)
+        switcher.pack_start(btn_source, False, False, 0)
+        hdr.pack_start(switcher, False, False, 0)
+
+        lbl_info = Gtk.Label(label="")
+        lbl_info.get_style_context().add_class("dim-label")
+        lbl_info.set_ellipsize(Pango.EllipsizeMode.END)
+        lbl_info.set_xalign(0.0)
+        hdr.pack_start(lbl_info, True, True, 4)
+
+        btn_copy = self._make_struct_hdr_btn(
+            ("edit-copy-symbolic", "edit-copy"), "edit-copy",
+            _("Copy"), lambda *a: _on_hdr_copy())
+        hdr.pack_end(btn_copy, False, False, 0)
+
+        btn_collapse = self._make_struct_hdr_btn(
+            ("go-up-symbolic", "list-remove-symbolic"), "go-up",
+            _("Collapse all"), lambda *a: _do_collapse_all())
+        btn_expand = self._make_struct_hdr_btn(
+            ("go-down-symbolic", "list-add-symbolic"), "go-down",
+            _("Expand all"), lambda *a: _do_expand_all())
+        btn_collapse.set_no_show_all(True)
+        btn_expand.set_no_show_all(True)
+        hdr.pack_end(btn_collapse, False, False, 0)
+        hdr.pack_end(btn_expand, False, False, 0)
+
+        lbl_status = Gtk.Label(label="")
+        lbl_status.get_style_context().add_class("dim-label")
+        lbl_status.set_no_show_all(True)
+        lbl_status.hide()
+        self._struct_status_lbl = lbl_status
+        hdr.pack_end(lbl_status, False, False, 4)
+
+        self._content.pack_start(hdr, False, False, 0)
+
+        stack = Gtk.Stack()
+        stack.set_transition_type(Gtk.StackTransitionType.NONE)
+        stack.set_hexpand(True)
+        stack.set_vexpand(True)
+        self._content.pack_start(stack, True, True, 0)
+
+        tree_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        src_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        stack.add_named(tree_box, "tree")
+        stack.add_named(src_box, "source")
+
+        state = {
+            "tree_built": False,
+            "src_built": False,
+            "tree_view": None,
+            "store": None,
+            "node_count": 0,
+            "tree_truncated": False,
+            "copy_nodes": {},
+            "syncing": False,
+        }
+
+        def _row_copy_text(store, it):
+            path_str = store.get_value(it, 4) or ""
+            raw_val = store.get_value(it, 3)
+            if raw_val:
+                return raw_val
+            obj = state["copy_nodes"].get(path_str)
+            if obj is not None:
+                try:
+                    if isinstance(obj, ElementTree.Element):
+                        return ElementTree.tostring(obj, encoding="unicode")
+                    return json.dumps(
+                        obj, indent=2, ensure_ascii=False, default=str)
+                except Exception:
+                    return str(obj)
+            return store.get_value(it, 1) or ""
+
+        def _selected_iter():
+            tv = state["tree_view"]
+            if tv is None:
+                return None, None
+            sel = tv.get_selection()
+            if sel is None:
+                return None, None
+            return sel.get_selected()
+
+        def _copy_selected_value():
+            model, it = _selected_iter()
+            if model is None or it is None:
+                return self._struct_copy_to_clipboard(display_source)
+            return self._struct_copy_to_clipboard(
+                _row_copy_text(model, it), primary=True)
+
+        def _copy_selected_key():
+            model, it = _selected_iter()
+            if model is None or it is None:
+                return False
+            return self._struct_copy_to_clipboard(
+                model.get_value(it, 0) or "", primary=True)
+
+        def _copy_selected_path():
+            model, it = _selected_iter()
+            if model is None or it is None:
+                return False
+            return self._struct_copy_to_clipboard(
+                model.get_value(it, 4) or "", primary=True)
+
+        def _do_expand_all():
+            tv = state["tree_view"]
+            st_model = state["store"]
+            if tv is None or st_model is None:
+                return
+            if state["node_count"] <= _STRUCT_EXPAND_ALL_CAP:
+                tv.expand_all()
+                return
+            # Large tree: expand root + first child level to stay responsive.
+            it = st_model.get_iter_first()
+            while it is not None:
+                p = st_model.get_path(it)
+                tv.expand_row(p, False)
+                child = st_model.iter_children(it)
+                while child is not None:
+                    tv.expand_row(st_model.get_path(child), False)
+                    child = st_model.iter_next(child)
+                it = st_model.iter_next(it)
+
+        def _do_collapse_all():
+            tv = state["tree_view"]
+            if tv is not None:
+                tv.collapse_all()
+
+        def _on_hdr_copy():
+            if stack.get_visible_child_name() == "tree":
+                _copy_selected_value()
+            else:
+                self._struct_copy_to_clipboard(display_source)
+
+        def _ensure_tree():
+            if state["tree_built"]:
+                return
+            state["tree_built"] = True
+            # Columns: 0=Key, 1=Display Value, 2=Type, 3=Copy Scalar, 4=Path
+            store = Gtk.TreeStore(str, str, str, str, str)
+            counter = [0]
+            truncated_flag = [False]
+            copy_nodes = state["copy_nodes"]
+            if is_xml:
+                _struct_populate_xml(
+                    store, None, parsed, "", counter, truncated_flag,
+                    copy_nodes, 0)
+            else:
+                _struct_populate_data(
+                    store, None, parsed, "", counter, truncated_flag,
+                    copy_nodes, 0)
+            state["store"] = store
+            state["node_count"] = counter[0]
+            state["tree_truncated"] = truncated_flag[0]
+
+            view = Gtk.TreeView(model=store)
+            view.get_style_context().add_class(META_SIZE_CSS_CLASS)
+            view.set_hexpand(True)
+            view.set_vexpand(True)
+            view.set_enable_tree_lines(True)
+            view.set_grid_lines(Gtk.TreeViewGridLines.HORIZONTAL)
+            view.set_search_column(0)
+
+            col_key = Gtk.TreeViewColumn(_("Key"))
+            col_key.set_resizable(True)
+            col_key.set_expand(False)
+            col_key.set_min_width(90)
+            rend_key = Gtk.CellRendererText()
+            rend_key.set_property("ellipsize", Pango.EllipsizeMode.END)
+            col_key.pack_start(rend_key, True)
+            col_key.add_attribute(rend_key, "text", 0)
+            view.append_column(col_key)
+
+            col_val = Gtk.TreeViewColumn(_("Value"))
+            col_val.set_resizable(True)
+            col_val.set_expand(True)
+            rend_val = Gtk.CellRendererText()
+            rend_val.set_property("ellipsize", Pango.EllipsizeMode.END)
+            col_val.pack_start(rend_val, True)
+            col_val.add_attribute(rend_val, "text", 1)
+            view.append_column(col_val)
+
+            col_type = Gtk.TreeViewColumn(_("Type"))
+            col_type.set_resizable(True)
+            col_type.set_expand(False)
+            rend_type = Gtk.CellRendererText()
+            rend_type.set_property("foreground", "#7f8c8d")
+            col_type.pack_start(rend_type, False)
+            col_type.add_attribute(rend_type, "text", 2)
+            view.append_column(col_type)
+
+            # Expand top-level roots so structure is immediately visible.
+            it = store.get_iter_first()
+            while it is not None:
+                view.expand_row(store.get_path(it), False)
+                it = store.iter_next(it)
+
+            def _on_row_activated(tv, tree_path, _col):
+                if tv.row_expanded(tree_path):
+                    tv.collapse_row(tree_path)
+                else:
+                    tv.expand_row(tree_path, False)
+
+            def _on_key_press(_tv, event):
+                ctrl = bool(event.state & Gdk.ModifierType.CONTROL_MASK)
+                keyval = event.keyval
+                if ctrl and keyval in (Gdk.KEY_c, Gdk.KEY_C):
+                    _copy_selected_value()
+                    return True
+                return False
+
+            def _on_button_press(tv, event):
+                if event.button != 3:
+                    return False
+                hit = tv.get_path_at_pos(int(event.x), int(event.y))
+                if hit is not None:
+                    tpath = hit[0]
+                    tv.get_selection().select_path(tpath)
+                menu = Gtk.Menu()
+                mi_val = Gtk.MenuItem(label=_("Copy value"))
+                mi_val.connect("activate", lambda *a: _copy_selected_value())
+                menu.append(mi_val)
+
+                mi_key = Gtk.MenuItem(label=_("Copy key"))
+                mi_key.connect("activate", lambda *a: _copy_selected_key())
+                menu.append(mi_key)
+
+                mi_path = Gtk.MenuItem(label=_("Copy path"))
+                mi_path.connect("activate", lambda *a: _copy_selected_path())
+                menu.append(mi_path)
+
+                menu.append(Gtk.SeparatorMenuItem())
+
+                mi_exp = Gtk.MenuItem(label=_("Expand all"))
+                mi_exp.connect("activate", lambda *a: _do_expand_all())
+                menu.append(mi_exp)
+
+                mi_col = Gtk.MenuItem(label=_("Collapse all"))
+                mi_col.connect("activate", lambda *a: _do_collapse_all())
+                menu.append(mi_col)
+
+                menu.show_all()
+                self._struct_ctx_menu = menu
+                try:
+                    menu.popup_at_pointer(event)
+                except Exception:
+                    menu.popup(None, None, None, None, event.button, event.time)
+                return True
+
+            view.connect("row-activated", _on_row_activated)
+            view.connect("key-press-event", _on_key_press)
+            view.connect("button-press-event", _on_button_press)
+
+            scroll = Gtk.ScrolledWindow()
+            scroll.set_policy(Gtk.PolicyType.AUTOMATIC,
+                              Gtk.PolicyType.AUTOMATIC)
+            scroll.set_overlay_scrolling(False)
+            scroll.add(view)
+            tree_box.pack_start(scroll, True, True, 0)
+            if truncated_flag[0]:
+                pack_hint(
+                    tree_box,
+                    _("Preview trimmed (max. %d entries).") % _STRUCT_NODE_CAP)
+            tree_box.show_all()
+            state["tree_view"] = view
+
+        def _ensure_source():
+            if state["src_built"]:
+                return
+            state["src_built"] = True
+            self._text_view(
+                display_source,
+                font="Monospace 9",
+                linenumbers=self._conf_text_linenumbers,
+                source_path=path,
+                container=src_box)
+            if auto_formatted:
+                pack_hint(
+                    src_box,
+                    _("Auto-formatted (minified %s).") % fmt.upper())
+            if source_truncated:
+                pack_hint(src_box, _("Preview trimmed (long file)."))
+            src_box.show_all()
+
+        def _update_header_for(mode):
+            if mode == "tree":
+                btn_expand.show()
+                btn_collapse.show()
+                btn_copy.set_tooltip_text(_("Copy selected value"))
+                lbl_info.set_text(
+                    "%s · %d" % (fmt.upper(), state["node_count"]))
+            else:
+                btn_expand.hide()
+                btn_collapse.hide()
+                btn_copy.set_tooltip_text(
+                    _("Copy formatted text") if auto_formatted
+                    else _("Copy source text"))
+                lbl_info.set_text(
+                    "%s · %s" % (fmt.upper(), _("Auto-formatted"))
+                    if auto_formatted else fmt.upper())
+
+        def _switch_mode(mode):
+            if state["syncing"]:
+                return
+            state["syncing"] = True
+            try:
+                if mode == "tree":
+                    _ensure_tree()
+                    btn_tree.set_active(True)
+                    btn_source.set_active(False)
+                    stack.set_visible_child_name("tree")
+                else:
+                    _ensure_source()
+                    btn_tree.set_active(False)
+                    btn_source.set_active(True)
+                    stack.set_visible_child_name("source")
+                _update_header_for(mode)
+            finally:
+                state["syncing"] = False
+
+        def _on_tree_toggled(btn):
+            if state["syncing"]:
+                return
+            if btn.get_active():
+                _switch_mode("tree")
+            else:
+                btn.set_active(True)
+
+        def _on_source_toggled(btn):
+            if state["syncing"]:
+                return
+            if btn.get_active():
+                _switch_mode("source")
+            else:
+                btn.set_active(True)
+
+        btn_tree.connect("toggled", _on_tree_toggled)
+        btn_source.connect("toggled", _on_source_toggled)
+
+        # Minified JSON/XML opens directly in auto-formatted Pretty-Print;
+        # regular structured files open in the collapsible Tree view.
+        initial_mode = "source" if auto_formatted else "tree"
+        _switch_mode(initial_mode)
+        self._last_textish = True
+        dbg("text/_render_structured_data: %s (%s, initial=%s, minified=%s)"
+            % (os.path.basename(path), fmt, initial_mode, auto_formatted))
+
     # → REF TXT-DOC-86
     def _render_font(self, path):
         try:
@@ -5858,10 +6399,582 @@ class TextRendererMixin:
         return False
 
 
-PREVIEWER_VERSION = "1.26.1"
+# --- Structured data helpers (JSON / YAML / XML / TOML, 1.27.0) -----------
+
+_STRUCT_FILE_CAP = 2 * 1024 * 1024   # 2 MB cap for structured parsing
+_STRUCT_NODE_CAP = 10000             # max TreeStore entries
+_STRUCT_DEPTH_CAP = 64               # max nesting depth
+_STRUCT_VAL_CAP = 240                # max display chars per TreeView cell
+_STRUCT_COPY_SCALAR_CAP = 65536      # max scalar chars cached for clipboard
+_STRUCT_EXPAND_ALL_CAP = 500         # full expand threshold
+
+
+class _YamlFallbackNeeded(Exception):
+    pass
+
+
+def _struct_is_minified(raw, fmt):
+    """Detect single-line or heavily minified JSON / XML."""
+    if fmt not in ("json", "xml"):
+        return False
+    s = raw.strip()
+    if len(s) < 120:
+        return False
+    nl = s.count("\n")
+    if nl <= 2:
+        return True
+    if nl <= 5 and (len(s) / (nl + 1)) > 200:
+        return True
+    return False
+
+
+def _struct_pretty_xml(raw_bytes):
+    root = ElementTree.fromstring(raw_bytes)
+    indent_fn = getattr(ElementTree, "indent", None)
+    if indent_fn is not None:
+        indent_fn(root, space="  ")
+    out = ElementTree.tostring(root, encoding="unicode")
+    head = raw_bytes[:120].lstrip()
+    if head.startswith(b"<?xml"):
+        end = head.find(b"?>")
+        if end > 0:
+            decl = head[:end + 2].decode("utf-8", "replace")
+            if not out.startswith("<?xml"):
+                out = decl + "\n" + out
+    return out
+
+
+def _struct_cell_text(text):
+    """Single-line display string capped for snappy TreeView rendering."""
+    if not text:
+        return ""
+    if "\n" in text or "\r" in text or "\t" in text:
+        text = text.replace("\r\n", " ↵ ").replace("\n", " ↵ ").replace(
+            "\r", " ↵ ").replace("\t", " ")
+    if len(text) > _STRUCT_VAL_CAP:
+        return text[:_STRUCT_VAL_CAP - 1] + "…"
+    return text
+
+
+def _struct_scalar_info(val):
+    """Return (display_val, type_label, copy_text) for a scalar value."""
+    if val is None:
+        return "null", "null", "null"
+    if isinstance(val, bool):
+        s = "true" if val else "false"
+        return s, "bool", s
+    if isinstance(val, (int, float)):
+        s = str(val)
+        return s, "number", s
+    if isinstance(val, (datetime.datetime, datetime.date, datetime.time)):
+        s = val.isoformat()
+        return s, "date", s
+    if isinstance(val, (bytes, bytearray)):
+        s = "<%d bytes>" % len(val)
+        return s, "bytes", s
+    s = str(val)
+    copy_s = s if len(s) <= _STRUCT_COPY_SCALAR_CAP else s[:_STRUCT_COPY_SCALAR_CAP]
+    return _struct_cell_text(s), "string", copy_s
+
+
+def _struct_join_path(parent_path, key, is_index=False):
+    if is_index:
+        return "%s[%s]" % (parent_path, key)
+    if not parent_path:
+        return str(key)
+    ks = str(key)
+    if ks and all(c.isalnum() or c in "_-" for c in ks):
+        return "%s.%s" % (parent_path, ks)
+    return "%s[%r]" % (parent_path, ks)
+
+
+def _struct_populate_data(store, parent, obj, path_prefix, counter,
+                          truncated, copy_nodes, depth):
+    if counter[0] >= _STRUCT_NODE_CAP:
+        truncated[0] = True
+        return
+    if depth >= _STRUCT_DEPTH_CAP:
+        counter[0] += 1
+        store.append(parent, ["…", _("Max nesting depth reached"), "limit", "", path_prefix])
+        return
+
+    if isinstance(obj, dict):
+        if parent is None and not obj:
+            counter[0] += 1
+            store.append(None, ["(root)", "{}", "object", "{}", ""])
+            return
+        for k, v in obj.items():
+            if counter[0] >= _STRUCT_NODE_CAP:
+                truncated[0] = True
+                return
+            ks = str(k)
+            p = _struct_join_path(path_prefix, ks, is_index=False)
+            counter[0] += 1
+            if isinstance(v, dict):
+                summary = "{}" if not v else ("{%d}" % len(v))
+                it = store.append(parent, [_struct_cell_text(ks), summary, "object", "", p])
+                copy_nodes[p] = v
+                _struct_populate_data(
+                    store, it, v, p, counter, truncated, copy_nodes, depth + 1)
+            elif isinstance(v, (list, tuple)):
+                summary = "[]" if not v else ("[%d]" % len(v))
+                it = store.append(parent, [_struct_cell_text(ks), summary, "array", "", p])
+                copy_nodes[p] = v
+                _struct_populate_data(
+                    store, it, v, p, counter, truncated, copy_nodes, depth + 1)
+            else:
+                disp, tname, cval = _struct_scalar_info(v)
+                store.append(parent, [_struct_cell_text(ks), disp, tname, cval, p])
+    elif isinstance(obj, (list, tuple)):
+        if parent is None and not obj:
+            counter[0] += 1
+            store.append(None, ["(root)", "[]", "array", "[]", ""])
+            return
+        for idx, v in enumerate(obj):
+            if counter[0] >= _STRUCT_NODE_CAP:
+                truncated[0] = True
+                return
+            ks = "[%d]" % idx
+            p = _struct_join_path(path_prefix, idx, is_index=True)
+            counter[0] += 1
+            if isinstance(v, dict):
+                summary = "{}" if not v else ("{%d}" % len(v))
+                it = store.append(parent, [ks, summary, "object", "", p])
+                copy_nodes[p] = v
+                _struct_populate_data(
+                    store, it, v, p, counter, truncated, copy_nodes, depth + 1)
+            elif isinstance(v, (list, tuple)):
+                summary = "[]" if not v else ("[%d]" % len(v))
+                it = store.append(parent, [ks, summary, "array", "", p])
+                copy_nodes[p] = v
+                _struct_populate_data(
+                    store, it, v, p, counter, truncated, copy_nodes, depth + 1)
+            else:
+                disp, tname, cval = _struct_scalar_info(v)
+                store.append(parent, [ks, disp, tname, cval, p])
+    else:
+        counter[0] += 1
+        disp, tname, cval = _struct_scalar_info(obj)
+        store.append(parent, ["(root)", disp, tname, cval, path_prefix])
+
+
+def _xml_split_tag(tag):
+    if isinstance(tag, str) and tag.startswith("{"):
+        end = tag.find("}")
+        if end > 1:
+            return tag[end + 1:], tag[1:end]
+    return str(tag), ""
+
+
+def _struct_populate_xml(store, parent, elem, path_prefix, counter,
+                         truncated, copy_nodes, depth, sibling_suffix=""):
+    if counter[0] >= _STRUCT_NODE_CAP:
+        truncated[0] = True
+        return
+    if depth >= _STRUCT_DEPTH_CAP:
+        counter[0] += 1
+        store.append(parent, ["…", _("Max nesting depth reached"), "limit", "", path_prefix])
+        return
+
+    local_tag, ns_uri = _xml_split_tag(elem.tag)
+    children = list(elem)
+    attrib = elem.attrib or {}
+    text = (elem.text or "").strip()
+    cur_path = "%s/%s%s" % (path_prefix, local_tag, sibling_suffix)
+
+    has_attrs = bool(attrib) or (bool(ns_uri) and parent is None)
+    counter[0] += 1
+    if not children and not has_attrs:
+        copy_s = text if len(text) <= _STRUCT_COPY_SCALAR_CAP else text[:_STRUCT_COPY_SCALAR_CAP]
+        store.append(
+            parent,
+            [_struct_cell_text(local_tag), _struct_cell_text(text),
+             "element", copy_s, cur_path])
+        return
+
+    if children:
+        summary = "<%d>" % len(children)
+    elif text:
+        summary = _struct_cell_text(text)
+    else:
+        summary = ""
+    it = store.append(
+        parent,
+        [_struct_cell_text(local_tag), summary, "element", "", cur_path])
+    copy_nodes[cur_path] = elem
+
+    if ns_uri and parent is None and counter[0] < _STRUCT_NODE_CAP:
+        counter[0] += 1
+        ap = cur_path + "/@xmlns"
+        store.append(
+            it, ["@xmlns", _struct_cell_text(ns_uri), "attr", ns_uri, ap])
+
+    for ak, av in attrib.items():
+        if counter[0] >= _STRUCT_NODE_CAP:
+            truncated[0] = True
+            return
+        ak_local, _ = _xml_split_tag(ak)
+        counter[0] += 1
+        ap = "%s/@%s" % (cur_path, ak_local)
+        av_s = str(av)
+        copy_s = av_s if len(av_s) <= _STRUCT_COPY_SCALAR_CAP else av_s[:_STRUCT_COPY_SCALAR_CAP]
+        store.append(
+            it, ["@" + _struct_cell_text(ak_local),
+                 _struct_cell_text(av_s), "attr", copy_s, ap])
+
+    if text and (children or has_attrs) and counter[0] < _STRUCT_NODE_CAP:
+        counter[0] += 1
+        tp = cur_path + "/#text"
+        copy_s = text if len(text) <= _STRUCT_COPY_SCALAR_CAP else text[:_STRUCT_COPY_SCALAR_CAP]
+        store.append(it, ["#text", _struct_cell_text(text), "text", copy_s, tp])
+
+    tag_totals = {}
+    for ch in children:
+        lt, _ = _xml_split_tag(ch.tag)
+        tag_totals[lt] = tag_totals.get(lt, 0) + 1
+    tag_seen = {}
+    for ch in children:
+        if counter[0] >= _STRUCT_NODE_CAP:
+            truncated[0] = True
+            return
+        lt, _ = _xml_split_tag(ch.tag)
+        idx = tag_seen.get(lt, 0)
+        tag_seen[lt] = idx + 1
+        sfx = ("[%d]" % idx) if tag_totals[lt] > 1 else ""
+        _struct_populate_xml(
+            store, it, ch, cur_path, counter, truncated, copy_nodes,
+            depth + 1, sibling_suffix=sfx)
+
+
+def _struct_parse_yaml(raw):
+    """Parse YAML via PyYAML safe_load_all when installed, else basic fallback."""
+    if HAVE_YAML and _YAML_MOD is not None:
+        docs = [d for d in _YAML_MOD.safe_load_all(raw) if d is not None]
+        if not docs:
+            return {}
+        if len(docs) == 1:
+            return docs[0]
+        return {"Document %d" % (i + 1): d for i, d in enumerate(docs)}
+    return _yaml_parse_basic(raw)
+
+
+def _yaml_strip_comment(line):
+    in_sq = False
+    in_dq = False
+    esc = False
+    for i, ch in enumerate(line):
+        if esc:
+            esc = False
+            continue
+        if in_dq:
+            if ch == "\\":
+                esc = True
+            elif ch == '"':
+                in_dq = False
+        elif in_sq:
+            if ch == "'":
+                in_sq = False
+        else:
+            if ch == '"':
+                in_dq = True
+            elif ch == "'":
+                in_sq = True
+            elif ch == "#" and (i == 0 or line[i - 1] in (" ", "\t")):
+                return line[:i].rstrip()
+    return line.rstrip()
+
+
+def _yaml_split_kv(text):
+    """Split a YAML mapping line 'key: value' outside quotes/brackets."""
+    in_sq = False
+    in_dq = False
+    esc = False
+    depth = 0
+    for i, ch in enumerate(text):
+        if esc:
+            esc = False
+            continue
+        if in_dq:
+            if ch == "\\":
+                esc = True
+            elif ch == '"':
+                in_dq = False
+        elif in_sq:
+            if ch == "'":
+                in_sq = False
+        else:
+            if ch == '"':
+                in_dq = True
+            elif ch == "'":
+                in_sq = True
+            elif ch in "[{":
+                depth += 1
+            elif ch in "]}":
+                depth = max(0, depth - 1)
+            elif ch == ":" and depth == 0:
+                if i + 1 == len(text) or text[i + 1] in (" ", "\t"):
+                    return text[:i].strip(), text[i + 1:].strip()
+    return None, None
+
+
+def _yaml_split_flow(inner):
+    items = []
+    cur = []
+    in_sq = False
+    in_dq = False
+    esc = False
+    depth = 0
+    for ch in inner:
+        if esc:
+            cur.append(ch)
+            esc = False
+            continue
+        if in_dq:
+            cur.append(ch)
+            if ch == "\\":
+                esc = True
+            elif ch == '"':
+                in_dq = False
+        elif in_sq:
+            cur.append(ch)
+            if ch == "'":
+                in_sq = False
+        else:
+            if ch == '"':
+                in_dq = True
+                cur.append(ch)
+            elif ch == "'":
+                in_sq = True
+                cur.append(ch)
+            elif ch in "[{":
+                depth += 1
+                cur.append(ch)
+            elif ch in "]}":
+                depth = max(0, depth - 1)
+                cur.append(ch)
+            elif ch == "," and depth == 0:
+                items.append("".join(cur).strip())
+                cur = []
+            else:
+                cur.append(ch)
+    tail = "".join(cur).strip()
+    if tail:
+        items.append(tail)
+    return items
+
+
+def _yaml_parse_scalar(val, depth=0):
+    if depth > 16:
+        raise _YamlFallbackNeeded("flow nesting too deep")
+    s = val.strip()
+    if not s or s in ("null", "Null", "NULL", "~"):
+        return None
+    if s[0] in ("&", "*", "!"):
+        raise _YamlFallbackNeeded("anchors/tags require PyYAML")
+    if s in ("true", "True", "TRUE"):
+        return True
+    if s in ("false", "False", "FALSE"):
+        return False
+    if len(s) >= 2 and s[0] == '"' and s[-1] == '"':
+        try:
+            return json.loads(s)
+        except Exception:
+            return s[1:-1]
+    if len(s) >= 2 and s[0] == "'" and s[-1] == "'":
+        return s[1:-1].replace("''", "'")
+    if s.startswith("[") and s.endswith("]"):
+        inner = s[1:-1].strip()
+        if not inner:
+            return []
+        return [_yaml_parse_scalar(x, depth + 1) for x in _yaml_split_flow(inner)]
+    if s.startswith("{") and s.endswith("}"):
+        inner = s[1:-1].strip()
+        if not inner:
+            return {}
+        out = {}
+        for part in _yaml_split_flow(inner):
+            k, v = _yaml_split_kv(part)
+            if k is None:
+                raise _YamlFallbackNeeded("invalid flow mapping")
+            out[str(_yaml_parse_scalar(k, depth + 1))] = _yaml_parse_scalar(
+                v, depth + 1)
+        return out
+    try:
+        if s.startswith(("0x", "0X")):
+            return int(s, 16)
+        if re.fullmatch(r"[+-]?\d+", s):
+            return int(s)
+        if re.fullmatch(r"[+-]?(?:\d+\.\d*|\.\d+)(?:[eE][+-]?\d+)?", s):
+            return float(s)
+    except Exception:
+        pass
+    return s
+
+
+def _yaml_parse_basic(raw):
+    """Minimal safe indentation-based YAML parser for environments without PyYAML."""
+    lines = raw.splitlines()
+    # Split into documents on top-level '---' / '...'
+    doc_chunks = []
+    cur = []
+    for ln in lines:
+        if ln.startswith("---") and (len(ln) == 3 or ln[3] in (" ", "\t")):
+            if cur:
+                doc_chunks.append(cur)
+                cur = []
+            continue
+        if ln.startswith("...") and (len(ln) == 3 or ln[3] in (" ", "\t")):
+            if cur:
+                doc_chunks.append(cur)
+                cur = []
+            continue
+        cur.append(ln)
+    if cur:
+        doc_chunks.append(cur)
+
+    docs = []
+    for chunk in doc_chunks:
+        cleaned = []
+        for ln in chunk:
+            if "\t" in ln[:len(ln) - len(ln.lstrip(" \t"))]:
+                raise _YamlFallbackNeeded("tab indentation")
+            c = _yaml_strip_comment(ln)
+            if c.strip():
+                indent = len(c) - len(c.lstrip(" "))
+                cleaned.append((indent, c[indent:], ln))
+        if not cleaned:
+            continue
+        obj, _idx = _yaml_parse_block(cleaned, 0, cleaned[0][0], 0)
+        if obj is not None:
+            docs.append(obj)
+    if not docs:
+        return {}
+    if len(docs) == 1:
+        return docs[0]
+    return {"Document %d" % (i + 1): d for i, d in enumerate(docs)}
+
+
+def _yaml_read_block_scalar(lines, idx, parent_indent, style):
+    collected = []
+    base_indent = None
+    while idx < len(lines):
+        ind, _txt, raw_ln = lines[idx]
+        if ind <= parent_indent:
+            break
+        if base_indent is None:
+            base_indent = ind
+        collected.append(raw_ln[min(base_indent, len(raw_ln)):])
+        idx += 1
+    sep = "\n" if style.startswith("|") else " "
+    return sep.join(collected), idx
+
+
+def _yaml_parse_block(lines, idx, expected_indent, depth):
+    if depth >= _STRUCT_DEPTH_CAP:
+        raise _YamlFallbackNeeded("YAML nesting too deep")
+    if idx >= len(lines):
+        return None, idx
+    ind, txt, _raw = lines[idx]
+    if ind < expected_indent:
+        return None, idx
+
+    # Sequence block
+    if txt == "-" or txt.startswith("- "):
+        arr = []
+        while idx < len(lines):
+            ind, txt, _raw = lines[idx]
+            if ind < expected_indent:
+                break
+            if ind > expected_indent or not (txt == "-" or txt.startswith("- ")):
+                break
+            rest = txt[1:].strip()
+            idx += 1
+            if not rest:
+                if idx < len(lines) and lines[idx][0] > expected_indent:
+                    val, idx = _yaml_parse_block(
+                        lines, idx, lines[idx][0], depth + 1)
+                else:
+                    val = None
+                arr.append(val)
+                continue
+            if rest in ("|", "|-", "|+", ">", ">-", ">+"):
+                val, idx = _yaml_read_block_scalar(
+                    lines, idx, expected_indent, rest)
+                arr.append(val)
+                continue
+            k, v = _yaml_split_kv(rest)
+            if k is not None:
+                if k == "<<" or k.startswith(("&", "*", "!")):
+                    raise _YamlFallbackNeeded("merge/anchor key")
+                item_indent = expected_indent + 2
+                item_map = {}
+                key_s = str(_yaml_parse_scalar(k))
+                if not v:
+                    if idx < len(lines) and lines[idx][0] > item_indent:
+                        item_map[key_s], idx = _yaml_parse_block(
+                            lines, idx, lines[idx][0], depth + 1)
+                    else:
+                        item_map[key_s] = None
+                elif v in ("|", "|-", "|+", ">", ">-", ">+"):
+                    item_map[key_s], idx = _yaml_read_block_scalar(
+                        lines, idx, item_indent, v)
+                else:
+                    item_map[key_s] = _yaml_parse_scalar(v)
+                if idx < len(lines) and lines[idx][0] >= item_indent:
+                    extra, idx = _yaml_parse_block(
+                        lines, idx, lines[idx][0], depth + 1)
+                    if isinstance(extra, dict):
+                        item_map.update(extra)
+                arr.append(item_map)
+            else:
+                arr.append(_yaml_parse_scalar(rest))
+        return arr, idx
+
+    # Mapping block
+    k0, _v0 = _yaml_split_kv(txt)
+    if k0 is not None:
+        mapping = {}
+        while idx < len(lines):
+            ind, txt, _raw = lines[idx]
+            if ind < expected_indent:
+                break
+            if ind > expected_indent:
+                raise _YamlFallbackNeeded("unexpected indentation")
+            k, v = _yaml_split_kv(txt)
+            if k is None:
+                break
+            if k == "<<" or k.startswith(("&", "*", "!")):
+                raise _YamlFallbackNeeded("merge/anchor key")
+            key_s = str(_yaml_parse_scalar(k))
+            idx += 1
+            if not v:
+                if idx < len(lines) and lines[idx][0] > expected_indent:
+                    val, idx = _yaml_parse_block(
+                        lines, idx, lines[idx][0], depth + 1)
+                elif (idx < len(lines) and lines[idx][0] == expected_indent
+                      and (lines[idx][1] == "-" or lines[idx][1].startswith("- "))):
+                    val, idx = _yaml_parse_block(
+                        lines, idx, expected_indent, depth + 1)
+                else:
+                    val = None
+                mapping[key_s] = val
+            elif v in ("|", "|-", "|+", ">", ">-", ">+"):
+                val, idx = _yaml_read_block_scalar(
+                    lines, idx, expected_indent, v)
+                mapping[key_s] = val
+            else:
+                mapping[key_s] = _yaml_parse_scalar(v)
+        return mapping, idx
+
+    # Single scalar document
+    return _yaml_parse_scalar(txt), idx + 1
+
+
+PREVIEWER_VERSION = "1.27.0"
 dbg("previewer_render_text %s loaded (F31: text/markdown/EML/e-book/font; "
     "F7: vCard contact card; F44: syntax highlighting via source_path; "
     "F8: CSV table; F6: SQLite overview; F52: ICS events; "
     "F54: EML attachments; F78: Markdown/EML print; "
+    "1.27.0: structured data JSON/YAML/XML/TOML; "
     "K4 markdown and read caps stay)"
     % PREVIEWER_VERSION)

@@ -6,7 +6,7 @@
 #, fuzzy
 msgid ""
 msgstr ""
-"Project-Id-Version: nemo-previewer-ng 1.26.1\n"
+"Project-Id-Version: nemo-previewer-ng 1.27.0\n"
 "Report-Msgid-Bugs-To: \n"
 "POT-Creation-Date: 2026-11-07 12:00+0000\n"
 "PO-Revision-Date: YEAR-MO-DA HO:MI+ZONE\n"
@@ -812,4 +812,64 @@ msgid "Previous page"
 msgstr ""
 
 msgid "Select all on page"
+msgstr ""
+
+msgid "Auto-formatted"
+msgstr ""
+
+msgid "Auto-formatted (minified %s)."
+msgstr ""
+
+msgid "Collapse all"
+msgstr ""
+
+msgid "Copy formatted text"
+msgstr ""
+
+msgid "Copy key"
+msgstr ""
+
+msgid "Copy path"
+msgstr ""
+
+msgid "Copy selected value"
+msgstr ""
+
+msgid "Copy source text"
+msgstr ""
+
+msgid "Copy value"
+msgstr ""
+
+msgid "Could not parse %s – showing plain text."
+msgstr ""
+
+msgid "Expand all"
+msgstr ""
+
+msgid "Key"
+msgstr ""
+
+msgid "Max nesting depth reached"
+msgstr ""
+
+msgid "Pretty-Print"
+msgstr ""
+
+msgid "Preview trimmed (max. %d entries)."
+msgstr ""
+
+msgid "Source"
+msgstr ""
+
+msgid "Tree"
+msgstr ""
+
+msgid "Type"
+msgstr ""
+
+msgid "Value"
+msgstr ""
+
+msgid "XML document type declarations are blocked for security – showing source text."
 msgstr ""

@@ -9,6 +9,16 @@ All notable changes to the Nemo Previewer are documented in this file. Format: [
 - Repo cleanup (user decision): the flat module copies in the repository root are gone – the seven `previewer_*.py` modules, `REFERENCE.md` and `po/de.po` live only in the subfolder `nemo-previewer-modules/`, as in the 1.0.0 release tree. The root keeps the entry point `previewer.py`, the docs and the pot file. The INSTALL copy steps now source the modules and the translation catalog from the subfolder (they had referenced root paths that the 1.0.0 tree no longer had). No code change, no version bump – the deployment layout is untouched.
 - Repo cleanup (user decision, follow-up): the two unused duplicate copies `previewer_render_select.py` and `previewer_render_util.py` in `nemo-previewer-modules/` are gone. They were byte-identical leftovers of the module-split era, imported by nothing (the code imports `previewer_select` and `previewer_util`); both were verified byte-identical to the current 1.19.3 modules immediately before deletion, so nothing newer was lost. The real modules are untouched. No code change, no version bump – the deployment layout is untouched.
 
+## \[1.27.0\] – 2026-12-10
+
+### Added
+
+- Structured data preview for JSON, YAML, XML, and TOML (`previewer_render_text.py`, `previewer_panel.py`):
+  - Interactive collapsible `Gtk.TreeView` (`Key`, `Value`, `Type`) with top-level expansion on load, **Expand all** / **Collapse all** buttons (safely capped for large trees), double-click expand/collapse, **Ctrl+C**, and right-click context menu (**Copy value**, **Copy key**, **Copy path**).
+  - Automatic detection and pretty-printing for single-line/minified JSON and XML files: minified files open directly in syntax-highlighted **Pretty-Print** mode with line numbers and an indicator banner, with instant 1-click switching between **Tree** and **Pretty-Print** / **Source**.
+  - Safe bounded parsing (2 MB file cap, 10,000 tree entries cap, 64 nesting depth cap), Expat DTD/XXE blocking for XML (`_xml_dtd_rejected`), stdlib `json` / `xml.etree.ElementTree` / `tomllib` (with `tomli` fallback), optional `yaml.safe_load_all` (with built-in indentation-based YAML fallback), and clean plain-text fallback on malformed or oversized files.
+  - Added German translations (`nemo-previewer-ng.pot`, `nemo-previewer-ng-modules/po/de.po`) and synchronized all modules to `1.27.0`.
+
 ## \[1.26.1\] – 2026-12-10
 
 ### Changed / Removed

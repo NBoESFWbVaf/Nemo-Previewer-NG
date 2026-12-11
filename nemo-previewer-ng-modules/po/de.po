@@ -4,7 +4,7 @@
 #
 msgid ""
 msgstr ""
-"Project-Id-Version: nemo-previewer-ng 1.26.1\n"
+"Project-Id-Version: nemo-previewer-ng 1.27.0\n"
 "Report-Msgid-Bugs-To: \n"
 "POT-Creation-Date: 2026-11-07 12:00+0000\n"
 "PO-Revision-Date: 2026-11-07 12:00+0000\n"
@@ -882,3 +882,63 @@ msgstr "Vorherige Seite"
 
 msgid "Select all on page"
 msgstr "Alles auf dieser Seite markieren"
+
+msgid "Auto-formatted"
+msgstr "Automatisch formatiert"
+
+msgid "Auto-formatted (minified %s)."
+msgstr "Automatisch formatiert (minifiziertes %s)."
+
+msgid "Collapse all"
+msgstr "Alle einklappen"
+
+msgid "Copy formatted text"
+msgstr "Formatierten Text kopieren"
+
+msgid "Copy key"
+msgstr "Schlüssel kopieren"
+
+msgid "Copy path"
+msgstr "Pfad kopieren"
+
+msgid "Copy selected value"
+msgstr "Ausgewählten Wert kopieren"
+
+msgid "Copy source text"
+msgstr "Quelltext kopieren"
+
+msgid "Copy value"
+msgstr "Wert kopieren"
+
+msgid "Could not parse %s – showing plain text."
+msgstr "%s konnte nicht geparst werden – zeige Klartext."
+
+msgid "Expand all"
+msgstr "Alle ausklappen"
+
+msgid "Key"
+msgstr "Schlüssel"
+
+msgid "Max nesting depth reached"
+msgstr "Maximale Verschachtelungstiefe erreicht"
+
+msgid "Pretty-Print"
+msgstr "Formatiert"
+
+msgid "Preview trimmed (max. %d entries)."
+msgstr "Vorschau gekürzt (max. %d Einträge)."
+
+msgid "Source"
+msgstr "Quelltext"
+
+msgid "Tree"
+msgstr "Baum"
+
+msgid "Type"
+msgstr "Typ"
+
+msgid "Value"
+msgstr "Wert"
+
+msgid "XML document type declarations are blocked for security – showing source text."
+msgstr "XML-Dokumenttypdeklarationen sind aus Sicherheitsgründen blockiert – zeige Quelltext."

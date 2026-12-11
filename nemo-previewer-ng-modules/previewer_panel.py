@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """
 nemo-previewer-ng
-previewer_panel.py – Version 1.26.1
+previewer_panel.py – Version 1.27.0
 
 Panel core: file-type dispatch, preview widgets and configuration;
 inherits the toolbar and renderer mixins and paints the panel
@@ -458,6 +458,10 @@ class PreviewPanel(PreviewToolbarMixin, MediaRendererMixin, DocsRendererMixin,
         self._pdf_count = 0
         self._pdf_cur_page = 0
         self._pdf_relayout_idle = 0
+        # 1.27.0: structured data (JSON/YAML/XML/TOML) transient UI refs
+        self._struct_status_lbl = None
+        self._struct_status_timer = 0
+        self._struct_ctx_menu = None
         # F68/F11: live waterfall items (set to a LIST by
         # _render_font) – re-rendered asynchronously on resize.
         self._font_wf = None
@@ -1028,6 +1032,15 @@ class PreviewPanel(PreviewToolbarMixin, MediaRendererMixin, DocsRendererMixin,
         self._pdf_gen += 1
         # K12: incremental resize passes abort as well.
         self._pdf_scale_gen += 1
+        # 1.27.0: drop structured-data status timer and context menu.
+        self._struct_status_lbl = None
+        self._struct_ctx_menu = None
+        if getattr(self, "_struct_status_timer", 0):
+            try:
+                GLib.source_remove(self._struct_status_timer)
+            except Exception:
+                pass
+            self._struct_status_timer = 0
         # F68: drop the font waterfall state and cancel any queued
         # async waterfall rescale for the torn-down preview.
         self._font_scale_gen += 1
@@ -1234,6 +1247,20 @@ class PreviewPanel(PreviewToolbarMixin, MediaRendererMixin, DocsRendererMixin,
                        "application/vnd.ms-opentype")
               or lower.endswith((".ttf", ".otf", ".ttc", ".woff"))):
             self._render_font(path)
+        elif (mime in ("application/json", "text/json")
+              or lower.endswith(".json")):
+            self._render_structured_data(path, "json")
+        elif (mime in ("application/x-yaml", "application/yaml",
+                       "text/yaml", "text/x-yaml")
+              or lower.endswith((".yaml", ".yml"))):
+            self._render_structured_data(path, "yaml")
+        elif (mime in ("application/toml", "text/x-toml")
+              or lower.endswith(".toml")):
+            self._render_structured_data(path, "toml")
+        elif ((mime in ("application/xml", "text/xml")
+               or lower.endswith(".xml"))
+              and not lower.endswith((".xhtml", ".htm", ".html"))):
+            self._render_structured_data(path, "xml")
         elif mime.startswith("text/") or os.path.splitext(lower)[1] in _TEXT_EXTRAS:
             self._render_text(path)
         elif os.path.splitext(lower)[1] in _OFFICE_EXTS:
@@ -1553,7 +1580,7 @@ class PreviewPanel(PreviewToolbarMixin, MediaRendererMixin, DocsRendererMixin,
 
     # → REF PAN-DOC-20
     def _text_view(self, text, font="9", markup=None, linenumbers=False,
-                   source_path=None):
+                   source_path=None, container=None):
         # F44/P2: highlight source code – only if GtkSourceView exists,
         # text_syntax is on, the buffer is not a minified single-line
         # blob, and a language is detected. Keep GtkSourceView's native
@@ -1584,7 +1611,8 @@ class PreviewPanel(PreviewToolbarMixin, MediaRendererMixin, DocsRendererMixin,
         if linenumbers:
             self._install_line_numbers(view, font,
                                        self._conf_text_line_spacing)
-        self._content.pack_start(scroll, True, True, 0)
+        target = self._content if container is None else container
+        target.pack_start(scroll, True, True, 0)
         # 0.16.2: always set the marker True ("current preview is
         # TextView-based"); previously the line-number switch sat
         # here, so the toggle only worked on disable.
@@ -1976,6 +2004,14 @@ class PreviewPanel(PreviewToolbarMixin, MediaRendererMixin, DocsRendererMixin,
         self._pdf_status_lbl = None
         self._pdf_pending_jump = None
         self._pdf_jumping = False
+        self._struct_status_lbl = None
+        self._struct_ctx_menu = None
+        if getattr(self, "_struct_status_timer", 0):
+            try:
+                GLib.source_remove(self._struct_status_timer)
+            except Exception:
+                pass
+            self._struct_status_timer = 0
         if getattr(self, "_pdf_jump_popover", None) is not None:
             try:
                 self._pdf_jump_popover.popdown()
@@ -2843,7 +2879,7 @@ class PreviewPanel(PreviewToolbarMixin, MediaRendererMixin, DocsRendererMixin,
             dbg("panel/_update_rec_dot: suppressed: %s" % e)
 
 
-PREVIEWER_VERSION = "1.26.1"
+PREVIEWER_VERSION = "1.27.0"
 dbg("previewer_panel %s loaded (F28/F29/F31 core: dispatch, helpers, "
     "config; renderers and toolbar as mixins)"
     % PREVIEWER_VERSION)
