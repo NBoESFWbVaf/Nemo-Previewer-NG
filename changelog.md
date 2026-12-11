@@ -9,6 +9,14 @@ All notable changes to the Nemo Previewer are documented in this file. Format: [
 - Repo cleanup (user decision): the flat module copies in the repository root are gone – the seven `previewer_*.py` modules, `REFERENCE.md` and `po/de.po` live only in the subfolder `nemo-previewer-modules/`, as in the 1.0.0 release tree. The root keeps the entry point `previewer.py`, the docs and the pot file. The INSTALL copy steps now source the modules and the translation catalog from the subfolder (they had referenced root paths that the 1.0.0 tree no longer had). No code change, no version bump – the deployment layout is untouched.
 - Repo cleanup (user decision, follow-up): the two unused duplicate copies `previewer_render_select.py` and `previewer_render_util.py` in `nemo-previewer-modules/` are gone. They were byte-identical leftovers of the module-split era, imported by nothing (the code imports `previewer_select` and `previewer_util`); both were verified byte-identical to the current 1.19.3 modules immediately before deletion, so nothing newer was lost. The real modules are untouched. No code change, no version bump – the deployment layout is untouched.
 
+## \[1.28.1\] – 2026-12-11
+
+### Fixed
+
+- Restored the preview toggle button in Nemo's toolbar (`previewer.py`):
+  - Fixed a regression introduced in `1.28.0` where early `st.view` assignment in `_live_view` / `_on_window_focus` / `_on_view_signal` caused `PanelState._view_ok` to skip `self._install_toolbar_toggle()` when `self.view is view`.
+  - Moved the toolbar toggle installation check outside the `self.view is not view` guard, verified attachment (`get_parent() is not None`) so a detached/rebuilt Nemo toolbar re-installs the button automatically, and excluded `aux_shell` from `_find_first_widget`.
+
 ## \[1.28.0\] – 2026-12-11
 
 ### Added

@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """
 nemo-previewer-ng
-previewer.py – Version 1.28.0
+previewer.py – Version 1.28.1
 
 Entry point and Nemo integration: injects the preview panel into
 every Nemo window (single-pane and F3 dual-pane), loads the seven
@@ -59,7 +59,7 @@ from previewer_panel import PreviewPanel
 
 # PREVIEWER_VERSION must be identical in all eight modules; the entry
 # point checks loaded modules and warns about outdated copies.
-PREVIEWER_VERSION = "1.28.0"
+PREVIEWER_VERSION = "1.28.1"
 import previewer_util
 import previewer_select
 import previewer_panel
@@ -127,10 +127,26 @@ class PanelState:
     # → REF ENT-DOC-2
     def _install_toolbar_toggle(self):
         # Idempotent: reconciliation may run repeatedly; a button
-        # already packed is never added twice. → REF ENT-TOGGLE-1
-        if self.toggle_btn is not None or getattr(
-                self.window, "_previewer_toggle", None) is not None:
-            return
+        # already packed and attached is never added twice. → REF ENT-TOGGLE-1
+        if self.toggle_btn is not None:
+            try:
+                if self.toggle_btn.get_parent() is not None:
+                    return
+            except Exception:
+                return
+            self.toggle_btn = None
+        existing = getattr(self.window, "_previewer_toggle", None)
+        if existing is not None:
+            try:
+                if existing.get_parent() is not None:
+                    self.toggle_btn = existing
+                    return
+            except Exception:
+                return
+            try:
+                self.window._previewer_toggle = None
+            except Exception:
+                pass
         icon = pick_icon(("builder-view-right-pane-symbolic",
                           "view-right-pane", "sidebar-show-symbolic",
                           "sidebar-symbolic"), "pan-end-symbolic")
@@ -181,6 +197,8 @@ class PanelState:
 
     # → REF ENT-DOC-4
     def _find_first_widget(self, widget, pred):
+        if widget is getattr(self.panel, "aux_shell", None):
+            return None
         if pred(widget):
             return widget
         if isinstance(widget, Gtk.Container):
@@ -717,8 +735,10 @@ def _view_ok(self, view):
                 self.tracked_views[view] = []
         _dump_a11y_once(self)
         _refresh_soon(self)
-        # F40: add the button later (if the toolbar was not there yet)
-        # – idempotent, no double packing.
+    # F40 (1.28.1): always ensure the Nemo toolbar toggle is installed and
+    # attached – even if st.view was already set earlier by _live_view or
+    # _on_window_focus, or if Nemo created/rebuilt its toolbar later.
+    if self.toggle_btn is None or self.toggle_btn.get_parent() is None:
         self._install_toolbar_toggle()
 
 
@@ -853,6 +873,7 @@ def _on_window_destroyed(window, st):
         st.pane_dirs.clear()
         st.crowbar_dirs.clear()
         st.view = None
+        st.toggle_btn = None
     except Exception as e:
         dbg("previewer/_on_window_destroyed: handlers suppressed: %s" % e)
     try:
