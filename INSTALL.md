@@ -1,6 +1,6 @@
 # Nemo Previewer NG — Installation
 
-A Nemo file manager extension that docks a preview panel to the right side of every Nemo window and renders the currently selected file: images (with EXIF orientation), text and source code, Markdown, e-mails, e-books (EPUB, FictionBook 2, MOBI), PDF, audio (with player), video, folders, office documents, vCard contacts, iCalendar events, package files (DEB/RPM/Arch), SQLite databases, and font files (TTF/OTF/WOFF1/TTC).
+A Nemo file manager extension that docks a preview panel to the right side of every Nemo window (single-pane and F3 dual-pane) and renders the currently selected file: images (with EXIF orientation, zoom, rotation, and flip), text and source code, Markdown, e-mails, structured data (JSON, YAML, XML, TOML), CSV tables, e-books (EPUB, FictionBook 2, MOBI), PDF (with page jump and text selection), audio (with player), video, folders, office documents, vCard contacts, iCalendar events, package files (DEB/RPM/Arch), SQLite databases, and font files (TTF/OTF/WOFF1/TTC).
 
 Repository: [https://github.com/NBoESFWbVaf/Nemo-Previewer-NG](https://github.com/NBoESFWbVaf/Nemo-Previewer-NG)
 
@@ -9,16 +9,16 @@ Repository: [https://github.com/NBoESFWbVaf/Nemo-Previewer-NG](https://github.co
 Tested on Linux Mint 22 and Debian 13 (Trixie) with Cinnamon/Nemo. The extension consists of **eight files that** **belong together** and must all carry the same version:
 
 
-| File                        | Purpose                                        |
-| --------------------------- | ---------------------------------------------- |
-| `previewer.py`              | Entry point: Nemo integration, panel injection |
-| `previewer_panel.py`        | Panel core: dispatch, helpers, config (F12)    |
-| `previewer_select.py`       | Selection detection (vtable, GTK, ATK)         |
-| `previewer_util.py`         | Helpers and configuration constants            |
-| `previewer_toolbar.py`      | Toolbar bar + settings window                  |
-| `previewer_render_media.py` | Renderers: images, SVG, audio, video           |
-| `previewer_render_docs.py`  | Renderers: PDF, Office                         |
-| `previewer_render_text.py`  | Renderers: text, Markdown, EML, e-books, fonts |
+| File                        | Purpose                                                                        |
+| --------------------------- | ------------------------------------------------------------------------------ |
+| `previewer.py`              | Entry point: Nemo integration, panel injection, F3 dual-pane tracking          |
+| `previewer_panel.py`        | Panel core: dispatch, helpers, aux column, config (F12)                        |
+| `previewer_select.py`       | Selection detection (vtable, GTK, ATK)                                         |
+| `previewer_util.py`         | Helpers and configuration constants                                            |
+| `previewer_toolbar.py`      | Action bar + settings side column                                              |
+| `previewer_render_media.py` | Renderers: images (zoom/rotate/flip), SVG, audio, video                        |
+| `previewer_render_docs.py`  | Renderers: PDF (page jump & text selection), Office                            |
+| `previewer_render_text.py`  | Renderers: text, Markdown, EML, JSON/YAML/XML/TOML, CSV, SQLite, e-books, fonts |
 
 The entry point `previewer.py` stays directly in `~/.local/share/nemo-python/extensions/` — Nemo only loads extensions from that top-level folder. The seven module files live in the subfolder `nemo-previewer-ng-modules` next to it; the entry point puts that subfolder on the import path at startup (before the extension folder itself, so flat leftover copies can never win). Since 0.65.1 the subfolder also holds one data file — `po/de.po`, the German translation catalog — which carries no version and is not part of the version lock. Since 1.18.0 the subfolder also holds the optional `vendor/` directory with `mermaid.min.js` (mermaid-js 10.9.3, MIT license, see `vendor/mermaid.LICENSE`) — the diagram engine for the Markdown preview and print, used only when the opt-in setting "Render Mermaid diagrams (JavaScript)" is enabled; without the file (or the setting) mermaid fences render as ordinary code blocks. Since 1.19.0 the vendor directory also holds `mathjax-config.js` and `mathjax-tex-svg.js` (MathJax 3.2.2, Apache 2.0 license, see `vendor/mathjax.LICENSE`) — the formula engine for the Markdown preview and print, used only when the opt-in setting "Render formulas (MathJax)" is enabled; without the files (or the setting) formulas render as ordinary code elements.
 
@@ -29,7 +29,7 @@ The entry point `previewer.py` stays directly in `~/.local/share/nemo-python/ext
 sudo apt install nemo-python python3-gi git
 ```
 
-**Optional packages** — each one unlocks additional preview types or detail windows:
+**Optional packages** — each one unlocks additional preview types or detail views:
 
 ```bash
 # PDF preview (Poppler) plus pycairo — the renderings of the PDF
@@ -50,7 +50,7 @@ sudo apt install gir1.2-rsvg-2.0
 # editor, practically always preinstalled on Mint via xed
 sudo apt install gir1.2-gtksource-4
 
-# Tag tables in the "more" windows: ALL EXIF details of photos and
+# Tag tables in the "more" side column: ALL EXIF details of photos and
 # the audio/video tags — read via the exiftool command line tool
 sudo apt install libimage-exiftool-perl
 
@@ -67,24 +67,33 @@ sudo apt install libreoffice-writer libreoffice-calc libreoffice-impress libreof
 # highlight, link detection) — without these packages the built-in
 # fallback parser renders the preview instead
 sudo apt install python3-markdown-it python3-mdit-py-plugins python3-linkify-it
+
+# HTML rendering & print for Markdown and HTML e-mails (WebKit2GTK)
+# plus Pygments syntax colors for fenced code blocks in Markdown HTML
+sudo apt install gir1.2-webkit2-4.1 python3-pygments
+
+# Full YAML tree preview (without python3-yaml a built-in basic YAML
+# parser handles standard files; on Python 3.8–3.10 also install
+# python3-tomli for TOML tree previews — Python 3.11+ uses stdlib tomllib)
+sudo apt install python3-yaml
 ```
 
 **All packages at once**
 
 ```bash
-sudo apt install nemo-python python3-gi git gir1.2-poppler-0.18 python3-cairo gir1.2-gst-plugins-base-1.0 gstreamer1.0-plugins-good gir1.2-rsvg-2.0 gir1.2-gtksource-4 libimage-exiftool-perl libreoffice-writer libreoffice-calc libreoffice-impress libreoffice-draw libreoffice-math python3-markdown-it python3-mdit-py-plugins python3-linkify-it
+sudo apt install nemo-python python3-gi git gir1.2-poppler-0.18 python3-cairo gir1.2-gst-plugins-base-1.0 gstreamer1.0-plugins-good gir1.2-rsvg-2.0 gir1.2-gtksource-4 libimage-exiftool-perl libreoffice-writer libreoffice-calc libreoffice-impress libreoffice-draw libreoffice-math python3-markdown-it python3-mdit-py-plugins python3-linkify-it gir1.2-webkit2-4.1 python3-pygments python3-yaml
 ```
 
 
-The extension itself needs **Python 3.8 or newer** – every distribution that ships Nemo 3.x already carries a newer one (tested on Python 3.12 and 3.13). Everything else runs on Python standard library modules only.
+The extension itself needs **Python 3.8 or newer** – every distribution that ships Nemo 3.x already carries a newer one (tested on Python 3.12 and 3.13). Everything else runs on Python standard library modules only (on Python 3.8–3.10, install `python3-tomli` if you want structured TOML previews).
 
 **Debian notes** (verified on Debian 13 "Trixie" with Cinnamon/Nemo)
 
 - There is **no `python-gi` package on Debian** — the Python 3 GObject bindings are called `python3-gi`. Installing `nemo-python` pulls in `python3-gi` and the Nemo GIR bindings automatically
 - Cinnamon on Debian does **not** preinstall `nemo-python`. Without it, extensions in `~/.local/share/nemo-python/extensions/` are silently ignored — the panel never appears
-- The SVG package is named `gir1.2-rsvg-2.0` on both Debian and Mint (Debian has no `gir1.2-rsvg` alias). PDF (`gir1.2-poppler-0.18`), `python3-cairo`, GStreamer, `gir1.2-gtksource-4`, `libimage-exiftool-perl` and the `libreoffice-writer/calc/impress/draw/math` component packages carry the same names on both distributions
+- The SVG package is named `gir1.2-rsvg-2.0` on both Debian and Mint (Debian has no `gir1.2-rsvg` alias). PDF (`gir1.2-poppler-0.18`), `python3-cairo`, GStreamer, `gir1.2-gtksource-4`, `libimage-exiftool-perl`, `python3-yaml` and the `libreoffice-writer/calc/impress/draw/math` component packages carry the same names on both distributions
 - The Markdown packages are `python3-markdown-it`, `python3-mdit-py-plugins` and `python3-linkify-it` on both Debian and Mint (pure Python, no compiler needed). They are optional — without them the Markdown preview falls back to the built-in parser; the engine can also be forced with `markdown_engine = legacy` in the `[previewer]` group of `~/.config/nemo-previewer-ng/nemo-previewer-ng.conf`
-- The **HTML rendering** of the Markdown preview additionally needs `gir1.2-webkit2-4.1` (same name on Debian and Mint; optional). Without it — or with `markdown_engine = legacy` — the preview falls back to the plain-text rendering of the Markdown packages alone. Optional and equally named: `python3-pygments` colors the fenced code blocks in the HTML preview. Links in the HTML preview open in the default browser; JavaScript and plugins stay disabled
+- The **HTML rendering** of Markdown and HTML e-mails uses `gir1.2-webkit2-4.1` (same name on Debian and Mint; optional). Without it — or with `markdown_engine = legacy` — Markdown falls back to Pango plain-text rendering. Optional and equally named: `python3-pygments` colors fenced code blocks in the HTML preview. All external links in HTML previews are disabled (dead links) for security; plugins stay disabled, and JavaScript stays off unless Mermaid or MathJax rendering is explicitly opted in
 
 ## Install
 
@@ -111,7 +120,10 @@ cp /tmp/Nemo-Previewer-NG/nemo-previewer-ng-modules/vendor/mathjax-tex-svg.js ~/
 ```bash
 nemo -q && nemo
 ```
-2. Check the log. Each module reports its version on load:
+2. Optional — check the startup log. Debug output is silent by default; start Nemo once with `NEMO_PREVIEWER_NG_DEBUG=1` (or enable debug logging in the extension settings) to see each module report its version on load:
+```bash
+nemo -q && NEMO_PREVIEWER_NG_DEBUG=1 nemo --no-desktop
+```
 ```text
 [previewer] previewer_util 1.28.2 loaded
 [previewer] previewer_select 1.28.2 loaded
@@ -124,11 +136,11 @@ nemo -q && nemo
 ```
 
    Eight lines with the same version number — anything else means an old file is still in one of the two folders.
-3. Select a file in Nemo. The panel appears on the right; toggle it with **Ctrl+Alt+P** or the button in its header. The divider between the file view and the panel is draggable.
+3. Select a file in Nemo. The panel appears on the right; toggle it with **Ctrl+Alt+P** or the preview toggle button in Nemo's toolbar (next to the view-mode buttons). The divider between the file view and the panel is draggable.
 
 ## Upgrade
 
-1. Overwrite **all eight files** — they share a version lock, and the entry point warns in the log about version mismatches. Since 0.35.0 the entry point sits in `extensions/` and the seven modules in the subfolder `nemo-previewer-ng-modules`. Since 0.65.1 also copy the translation catalog (`po/de.po` into the subfolder's `po/`). Upgrading from a flat layout (≤ 0.34.1): also delete the old module copies (`previewer_*.py`) from `extensions/` afterwards.
+1. Overwrite **all eight files** — they share a version lock, and the entry point warns in the log about version mismatches. Since 0.35.0 the entry point sits in `extensions/` and the seven modules in the subfolder `nemo-previewer-ng-modules`. Also copy the translation catalog (`po/de.po` into the subfolder's `po/`) and the `vendor/` files (`mermaid.min.js`, `mathjax-config.js`, `mathjax-tex-svg.js` into the subfolder's `vendor/`). Upgrading from a flat layout (≤ 0.34.1): also delete the old module copies (`previewer_*.py`) from `extensions/` afterwards.
 2. Remove stale bytecode caches (both folders), then restart Nemo:
 ```bash
 rm -rf ~/.local/share/nemo-python/extensions/__pycache__ ~/.local/share/nemo-python/extensions/nemo-previewer-ng-modules/__pycache__
@@ -151,7 +163,7 @@ Optional — compiled `.mo` override: if a compiled catalog exists in `locale/<l
 ```bash
 cd <repository>
 mkdir -p ~/.local/share/nemo-python/extensions/nemo-previewer-ng-modules/locale/de/LC_MESSAGES
-msgfmt -o ~/.local/share/nemo-python/extensions/nemo-previewer-ng-modules/locale/de/LC_MESSAGES/nemo-previewer-ng.mo po/de.po
+msgfmt -o ~/.local/share/nemo-python/extensions/nemo-previewer-ng-modules/locale/de/LC_MESSAGES/nemo-previewer-ng.mo nemo-previewer-ng-modules/po/de.po
 nemo -q && nemo
 ```
 
@@ -171,17 +183,18 @@ nemo -q && nemo
 
 ## Debugging
 
-For debugging, close your filebrowser and start it again over terminal.
+Debug logging is disabled by default. To inspect startup and runtime messages in the terminal (and mirror them to `~/.local/state/nemo-previewer-ng/previewer.log`), restart Nemo with `NEMO_PREVIEWER_NG_DEBUG=1` — or toggle debug logging in the extension settings:
 
-```
-nemo -q && nemo --no-desktop
-```
-
-Set `NEMO_PREVIEWER_NG_TRACE=1` to log every function call of the extension — arguments, return values and exceptions — and `NEMO_PREVIEWER_NG_TRACE=line` to log every executed line as well (no variable set: no hook, no overhead):
-
-```
+```bash
 nemo -q
-NEMO_PREVIEWER_NG_TRACE=1 nemo --no-desktop
+NEMO_PREVIEWER_NG_DEBUG=1 nemo --no-desktop
+```
+
+Set `NEMO_PREVIEWER_NG_TRACE=1` to additionally log every function call of the extension — arguments, return values and exceptions — and `NEMO_PREVIEWER_NG_TRACE=line` to log every executed line as well (no variable set: no hook, no overhead):
+
+```bash
+nemo -q
+NEMO_PREVIEWER_NG_DEBUG=1 NEMO_PREVIEWER_NG_TRACE=1 nemo --no-desktop
 ```
 
 ## Troubleshooting
@@ -189,7 +202,7 @@ NEMO_PREVIEWER_NG_TRACE=1 nemo --no-desktop
 
 | Symptom                                           | Cause and fix                                                                                                  |
 | ------------------------------------------------- | -------------------------------------------------------------------------------------------------------------- |
-| No `loaded`/`ready` lines in the log            | `nemo-python` missing, `previewer.py` not in `~/.local/share/nemo-python/extensions/`, or the modules not in the `nemo-previewer-ng-modules` subfolder                          |
+| No `loaded`/`ready` lines in the log            | `NEMO_PREVIEWER_NG_DEBUG=1` not set (debug logging is silent by default), `nemo-python` missing, `previewer.py` not in `~/.local/share/nemo-python/extensions/`, or the modules not in the `nemo-previewer-ng-modules` subfolder |
 | Version warning in the log, or different versions | Mixed old/new files — copy **all eight** files again (entry point in `extensions/`, modules in the `nemo-previewer-ng-modules` subfolder); flat leftovers in `extensions/` never win, delete them                          |
 | Panel loads but stays empty                       | Watch the terminal; renderers log errors there. A missing preview type usually just needs its optional package |
 | Office preview converts over and over             | Old version before 0.3.x — update; the cache failed on `/tmp` being a separate device                          |
