@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """
 nemo-previewer-ng
-previewer_render_docs.py – Version 1.26.0
+previewer_render_docs.py – Version 1.26.1
 
 Document renderers: PDF as scrollable pages, office documents
 via LibreOffice background conversion with caching.
@@ -42,7 +42,6 @@ from previewer_util import (
     _xml_dtd_rejected,
     pack_hint,
     pick_icon,
-    build_text_view,
 )
 
 # --- Optional modules (missing ones just reduce the previews) ---
@@ -428,7 +427,9 @@ class DocsRendererMixin:
         count = n if cap == 0 else min(n, cap)
         self._pdf_doc = doc
         self._pdf_count = count
-        self._pdf_text_mode = False
+        self._pdf_page_sizes = []
+        self._pdf_sel = None
+        self._pdf_ctx_menu = None
         self._pdf_pending_jump = None
         self._pdf_jumping = False
         # F12 part 3: the current preview is a document page view –
@@ -448,24 +449,26 @@ class DocsRendererMixin:
         self._pdf_cur_page = 1
         # Page 1 immediately – only then is the panel usable.
         try:
-            pb = self._pdf_page_pixbuf(doc.get_page(0), src_w, invert=invert)
-            img = Gtk.Image()
-            img.set_halign(Gtk.Align.CENTER)
-            img.set_valign(Gtk.Align.START)
-            box.pack_start(img, False, False, 0)
+            page0 = doc.get_page(0)
+            pb = self._pdf_page_pixbuf(page0, src_w, invert=invert)
+            pw_pt, ph_pt = page0.get_size()
+            da = self._pdf_make_page_widget(0)
+            box.pack_start(da, False, False, 0)
             self._pdf_src.append(pb)
-            self._pdf_imgs.append(img)
+            self._pdf_imgs.append(da)
             self._pdf_scaled.append(0)
+            self._pdf_page_sizes.append((float(pw_pt), float(ph_pt)))
         except Exception as exc:
             dbg("PDF page 1 not renderable: %s" % exc)
         if not self._pdf_src:
             pack_hint(self._content, _("The PDF could not be rendered."))
             self._pdf_box = None
             self._pdf_doc = None
+            self._pdf_page_sizes = None
             return
-        # F14 / 1.26.0: compact PDF header bar – clickable page indicator
-        # (opens direct page jump popover), prev/next page buttons, 1-click
-        # page text copy, and optional PDF text selection mode.
+        # F14 / 1.26.1: compact PDF header bar – clickable page indicator
+        # (opens direct page jump popover), prev/next page buttons, and
+        # copy button (copies direct on-page selection or current page).
         hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=2)
         self._pdf_prev_btn = None
         self._pdf_next_btn = None
@@ -504,24 +507,10 @@ class DocsRendererMixin:
 
         btn_copy = self._make_pdf_hdr_btn(
             ("edit-copy-symbolic", "edit-copy"), "edit-copy",
-            _("Copy text of current page"), self._on_pdf_copy_clicked)
+            _("Copy selected text or current page"),
+            self._on_pdf_copy_clicked)
         self._pdf_copy_btn = btn_copy
         hdr.pack_end(btn_copy, False, False, 0)
-
-        btn_text = Gtk.ToggleButton()
-        btn_text.set_image(Gtk.Image.new_from_icon_name(
-            pick_icon(("insert-text-symbolic", "text-x-generic-symbolic",
-                       "edit-select-all-symbolic"), "text-x-generic"),
-            Gtk.IconSize.MENU))
-        btn_text.set_relief(Gtk.ReliefStyle.NONE)
-        try:
-            btn_text.set_can_focus(False)
-        except Exception:
-            pass
-        btn_text.set_tooltip_text(_("Select and copy PDF text"))
-        btn_text.connect("toggled", self._on_pdf_text_toggled)
-        self._pdf_text_btn = btn_text
-        hdr.pack_end(btn_text, False, False, 0)
 
         lbl_status = Gtk.Label(label="")
         lbl_status.get_style_context().add_class("dim-label")
@@ -555,6 +544,377 @@ class DocsRendererMixin:
                       % (count, n))
         # → REF DOC-F14-1
         self._content.show_all()
+
+    def _pdf_make_page_widget(self, idx):
+        da = Gtk.DrawingArea()
+        da.set_halign(Gtk.Align.CENTER)
+        da.set_valign(Gtk.Align.START)
+        try:
+            da.set_can_focus(True)
+        except Exception:
+            pass
+        da._pvw_pb = None
+        da._pvw_disp_w = 1
+        da._pvw_disp_h = 1
+        da._pvw_page_idx = idx
+        try:
+            da.add_events(
+                Gdk.EventMask.BUTTON_PRESS_MASK
+                | Gdk.EventMask.BUTTON_RELEASE_MASK
+                | Gdk.EventMask.POINTER_MOTION_MASK
+                | Gdk.EventMask.KEY_PRESS_MASK
+            )
+        except Exception as e:
+            dbg("docs/_pdf_make_page_widget: events suppressed: %s" % e)
+        da.connect("draw", self._on_pdf_page_draw, idx)
+        da.connect("button-press-event", self._on_pdf_page_btn_press, idx)
+        da.connect("motion-notify-event", self._on_pdf_page_motion, idx)
+        da.connect("button-release-event", self._on_pdf_page_btn_release, idx)
+        da.connect("key-press-event", self._on_pdf_page_key_press, idx)
+        da.connect("realize", self._on_pdf_page_realize, idx)
+        return da
+
+    def _on_pdf_page_realize(self, da, idx):
+        try:
+            win = da.get_window()
+            if win is not None:
+                cur = Gdk.Cursor.new_from_name(win.get_display(), "text")
+                if cur is not None:
+                    win.set_cursor(cur)
+        except Exception:
+            pass
+
+    def _pdf_widget_to_pt(self, idx, x, y):
+        sizes = getattr(self, "_pdf_page_sizes", None) or []
+        if idx < 0 or idx >= len(sizes) or not self._pdf_imgs:
+            return 0.0, 0.0
+        pw_pt, ph_pt = sizes[idx]
+        da = self._pdf_imgs[idx]
+        dw = float(getattr(da, "_pvw_disp_w", 0) or 1)
+        dh = float(getattr(da, "_pvw_disp_h", 0) or 1)
+        px = max(0.0, min(pw_pt, float(x) * pw_pt / dw))
+        py = max(0.0, min(ph_pt, float(y) * ph_pt / dh))
+        return px, py
+
+    def _pdf_make_rect(self, x1, y1, x2, y2):
+        r = Poppler.Rectangle()
+        r.x1 = float(x1)
+        r.y1 = float(y1)
+        r.x2 = float(x2)
+        r.y2 = float(y2)
+        return r
+
+    def _pdf_sel_recompute_rects(self, sel):
+        sel["rects"] = []
+        doc = getattr(self, "_pdf_doc", None)
+        sizes = getattr(self, "_pdf_page_sizes", None) or []
+        imgs = self._pdf_imgs or []
+        idx = sel.get("page_idx", -1)
+        if (doc is None or idx < 0 or idx >= len(sizes)
+                or idx >= len(imgs)):
+            return
+        try:
+            pw_pt = sizes[idx][0]
+            dw = float(getattr(imgs[idx], "_pvw_disp_w", 0) or 1)
+            scale = dw / max(pw_pt, 1.0)
+            page = doc.get_page(idx)
+            if page is None:
+                return
+            rect = self._pdf_make_rect(
+                sel["x1"], sel["y1"], sel["x2"], sel["y2"])
+            reg = page.get_selected_region(scale, sel["style"], rect)
+            if reg is not None:
+                rects = []
+                for k in range(reg.num_rectangles()):
+                    rc = reg.get_rectangle(k)
+                    rects.append((rc.x, rc.y, rc.width, rc.height))
+                sel["rects"] = rects
+        except Exception as e:
+            dbg("docs/_pdf_sel_recompute_rects: suppressed: %s" % e)
+
+    def _pdf_sel_extract_text(self, sel):
+        doc = getattr(self, "_pdf_doc", None)
+        idx = sel.get("page_idx", -1)
+        if doc is None or idx < 0:
+            sel["text"] = ""
+            return ""
+        try:
+            page = doc.get_page(idx)
+            if page is None:
+                sel["text"] = ""
+                return ""
+            rect = self._pdf_make_rect(
+                sel["x1"], sel["y1"], sel["x2"], sel["y2"])
+            text = _pdf_clean_text(page.get_selected_text(sel["style"], rect))
+            sel["text"] = text
+            return text
+        except Exception as e:
+            dbg("docs/_pdf_sel_extract_text: suppressed: %s" % e)
+            sel["text"] = ""
+            return ""
+
+    def _pdf_sel_clear(self):
+        old = getattr(self, "_pdf_sel", None)
+        self._pdf_sel = None
+        if old is not None and self._pdf_imgs:
+            oidx = old.get("page_idx", -1)
+            if 0 <= oidx < len(self._pdf_imgs):
+                try:
+                    self._pdf_imgs[oidx].queue_draw()
+                except Exception:
+                    pass
+
+    def _pdf_set_primary(self, text):
+        if not text:
+            return
+        try:
+            sel_primary = getattr(Gdk, "SELECTION_PRIMARY", None)
+            if sel_primary is not None:
+                Gtk.Clipboard.get(sel_primary).set_text(text, -1)
+        except Exception:
+            pass
+
+    def _pdf_copy_text(self, text):
+        if not text or not text.strip():
+            self._pdf_flash_status(_("No text"))
+            return False
+        try:
+            cb = Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD)
+            cb.set_text(text, -1)
+            try:
+                cb.store()
+            except Exception:
+                pass
+            self._pdf_flash_status(_("Copied"))
+            return True
+        except Exception as e:
+            dbg("docs/_pdf_copy_text: suppressed: %s" % e)
+            return False
+
+    def _pdf_select_all_page(self, idx):
+        sizes = getattr(self, "_pdf_page_sizes", None) or []
+        if (getattr(self, "_destroyed", False) or not self._pdf_imgs
+                or idx < 0 or idx >= len(sizes)
+                or idx >= len(self._pdf_imgs)):
+            return
+        self._pdf_sel_clear()
+        pw_pt, ph_pt = sizes[idx]
+        sel = {
+            "page_idx": idx,
+            "x1": 0.0,
+            "y1": 0.0,
+            "x2": pw_pt,
+            "y2": ph_pt,
+            "start_px": (0.0, 0.0),
+            "style": Poppler.SelectionStyle.GLYPH,
+            "rects": [],
+            "text": "",
+            "dragging": False,
+            "moved": True,
+        }
+        self._pdf_sel_recompute_rects(sel)
+        text = self._pdf_sel_extract_text(sel)
+        if text:
+            self._pdf_sel = sel
+            self._pdf_set_primary(text)
+            self._pdf_imgs[idx].queue_draw()
+        else:
+            self._pdf_flash_status(_("No text"))
+
+    def _pdf_sel_highlight_rgba(self, widget):
+        try:
+            ok, col = widget.get_style_context().lookup_color(
+                "theme_selected_bg_color")
+            if ok and col is not None:
+                return (col.red, col.green, col.blue, 0.35)
+        except Exception:
+            pass
+        return (0.21, 0.52, 0.89, 0.35)
+
+    def _on_pdf_page_draw(self, da, cr, idx):
+        pb = getattr(da, "_pvw_pb", None)
+        if pb is not None:
+            try:
+                Gdk.cairo_set_source_pixbuf(cr, pb, 0, 0)
+                cr.paint()
+            except Exception as e:
+                dbg("docs/_on_pdf_page_draw: paint suppressed: %s" % e)
+        sel = getattr(self, "_pdf_sel", None)
+        if sel is not None and sel.get("page_idx") == idx and sel.get("rects"):
+            try:
+                r, g, b, a = self._pdf_sel_highlight_rgba(da)
+                cr.set_source_rgba(r, g, b, a)
+                for rx, ry, rw, rh in sel["rects"]:
+                    cr.rectangle(rx, ry, rw, rh)
+                cr.fill()
+            except Exception as e:
+                dbg("docs/_on_pdf_page_draw: highlight suppressed: %s" % e)
+        return False
+
+    def _on_pdf_page_btn_press(self, da, event, idx):
+        if getattr(self, "_destroyed", False):
+            return False
+        btn = getattr(event, "button", 0)
+        if btn == 3:
+            self._pdf_show_context_menu(event, idx)
+            return True
+        if btn != 1:
+            return False
+        try:
+            da.grab_focus()
+        except Exception:
+            pass
+        px, py = self._pdf_widget_to_pt(idx, event.x, event.y)
+        ev_type = getattr(event, "type", None)
+        dbl = getattr(Gdk.EventType, "DOUBLE_BUTTON_PRESS",
+                      getattr(Gdk.EventType, "_2BUTTON_PRESS", None))
+        tpl = getattr(Gdk.EventType, "TRIPLE_BUTTON_PRESS",
+                      getattr(Gdk.EventType, "_3BUTTON_PRESS", None))
+        if (tpl is not None and ev_type == tpl) or (
+                dbl is not None and ev_type == dbl):
+            style = (Poppler.SelectionStyle.LINE
+                     if (tpl is not None and ev_type == tpl)
+                     else Poppler.SelectionStyle.WORD)
+            self._pdf_sel_clear()
+            sel = {
+                "page_idx": idx,
+                "x1": px,
+                "y1": py,
+                "x2": px,
+                "y2": py,
+                "start_px": (float(event.x), float(event.y)),
+                "style": style,
+                "rects": [],
+                "text": "",
+                "dragging": False,
+                "moved": True,
+            }
+            self._pdf_sel_recompute_rects(sel)
+            text = self._pdf_sel_extract_text(sel)
+            if text:
+                self._pdf_sel = sel
+                self._pdf_set_primary(text)
+            da.queue_draw()
+            return True
+
+        self._pdf_sel_clear()
+        self._pdf_sel = {
+            "page_idx": idx,
+            "x1": px,
+            "y1": py,
+            "x2": px,
+            "y2": py,
+            "start_px": (float(event.x), float(event.y)),
+            "style": Poppler.SelectionStyle.GLYPH,
+            "rects": [],
+            "text": "",
+            "dragging": True,
+            "moved": False,
+        }
+        da.queue_draw()
+        return True
+
+    def _on_pdf_page_motion(self, da, event, idx):
+        sel = getattr(self, "_pdf_sel", None)
+        if (not sel or not sel.get("dragging")
+                or sel.get("page_idx") != idx
+                or getattr(self, "_destroyed", False)):
+            return False
+        sx, sy = sel["start_px"]
+        if not sel["moved"]:
+            dx = float(event.x) - sx
+            dy = float(event.y) - sy
+            if dx * dx + dy * dy < 9.0:
+                return True
+            sel["moved"] = True
+        px, py = self._pdf_widget_to_pt(idx, event.x, event.y)
+        sel["x2"] = px
+        sel["y2"] = py
+        self._pdf_sel_recompute_rects(sel)
+        da.queue_draw()
+        return True
+
+    def _on_pdf_page_btn_release(self, da, event, idx):
+        if getattr(event, "button", 0) != 1:
+            return False
+        sel = getattr(self, "_pdf_sel", None)
+        if not sel or not sel.get("dragging") or sel.get("page_idx") != idx:
+            return False
+        sel["dragging"] = False
+        if not sel.get("moved"):
+            self._pdf_sel = None
+            da.queue_draw()
+            return True
+        px, py = self._pdf_widget_to_pt(idx, event.x, event.y)
+        sel["x2"] = px
+        sel["y2"] = py
+        self._pdf_sel_recompute_rects(sel)
+        text = self._pdf_sel_extract_text(sel)
+        if text:
+            self._pdf_set_primary(text)
+        else:
+            self._pdf_sel = None
+        da.queue_draw()
+        return True
+
+    def _on_pdf_page_key_press(self, da, event, idx):
+        if getattr(self, "_destroyed", False):
+            return False
+        keyval = getattr(event, "keyval", 0)
+        state = getattr(event, "state", 0)
+        ctrl = bool(state & getattr(Gdk.ModifierType, "CONTROL_MASK", 0))
+        if ctrl and keyval in (
+                getattr(Gdk, "KEY_c", -1), getattr(Gdk, "KEY_C", -1)):
+            sel = getattr(self, "_pdf_sel", None)
+            if sel is not None and sel.get("text"):
+                self._pdf_copy_text(sel["text"])
+                return True
+        elif ctrl and keyval in (
+                getattr(Gdk, "KEY_a", -1), getattr(Gdk, "KEY_A", -1)):
+            self._pdf_select_all_page(idx)
+            return True
+        elif keyval == getattr(Gdk, "KEY_Escape", -1):
+            if getattr(self, "_pdf_sel", None) is not None:
+                self._pdf_sel_clear()
+                return True
+        return False
+
+    def _pdf_show_context_menu(self, event, idx):
+        try:
+            menu = Gtk.Menu()
+            sel = getattr(self, "_pdf_sel", None)
+            has_sel = bool(sel is not None and sel.get("text"))
+
+            mi_copy = Gtk.MenuItem(label=_("Copy"))
+            mi_copy.set_sensitive(has_sel)
+            if has_sel:
+                txt = sel["text"]
+                mi_copy.connect(
+                    "activate", lambda *_a, t=txt: self._pdf_copy_text(t))
+            menu.append(mi_copy)
+
+            mi_all = Gtk.MenuItem(label=_("Select all on page"))
+            mi_all.connect(
+                "activate", lambda *_a, i=idx: self._pdf_select_all_page(i))
+            menu.append(mi_all)
+
+            mi_page = Gtk.MenuItem(label=_("Copy page text"))
+            mi_page.connect(
+                "activate",
+                lambda *_a, i=idx: self._pdf_copy_text(
+                    self._pdf_extract_page_text(i)))
+            menu.append(mi_page)
+
+            menu.show_all()
+            self._pdf_ctx_menu = menu
+            if hasattr(menu, "popup_at_pointer"):
+                menu.popup_at_pointer(event)
+            else:
+                menu.popup(None, None, None, None,
+                           getattr(event, "button", 3),
+                           getattr(event, "time", 0))
+        except Exception as e:
+            dbg("docs/_pdf_show_context_menu: suppressed: %s" % e)
 
     def _make_pdf_hdr_btn(self, icon_names, fallback, tooltip, callback):
         btn = Gtk.Button()
@@ -703,7 +1063,6 @@ class DocsRendererMixin:
     def _pdf_scroll_to_index_idle(self, idx, gen):
         if (getattr(self, "_destroyed", False)
                 or gen != self._pdf_gen
-                or getattr(self, "_pdf_text_mode", False)
                 or not self._pdf_imgs or idx >= len(self._pdf_imgs)):
             return False
         self._pdf_scroll_to_index(idx)
@@ -716,10 +1075,6 @@ class DocsRendererMixin:
         idx = page - 1
         self._pdf_cur_page = page
         self._pdf_update_nav()
-        if getattr(self, "_pdf_text_mode", False):
-            self._pdf_pending_jump = idx
-            self._pdf_refresh_text_view()
-            return
         if self._pdf_imgs and idx < len(self._pdf_imgs):
             self._pdf_pending_jump = None
             self._pdf_scroll_to_index(idx)
@@ -746,60 +1101,6 @@ class DocsRendererMixin:
         except Exception as e:
             dbg("docs/_pdf_extract_page_text: suppressed: %s" % e)
             return ""
-
-    def _pdf_refresh_text_view(self):
-        view = getattr(self, "_pdf_text_view", None)
-        if view is None or getattr(self, "_destroyed", False):
-            return
-        page = _pdf_clamp_page(
-            getattr(self, "_pdf_cur_page", 1) or 1,
-            max(1, getattr(self, "_pdf_count", 1) or 1))
-        text = self._pdf_extract_page_text(page - 1)
-        if not text:
-            text = _("No selectable text on page %d.") % page
-        try:
-            buf = view.get_buffer()
-            buf.set_text(text)
-            scroll = getattr(self, "_pdf_text_scroll", None)
-            if scroll is not None:
-                vadj = scroll.get_vadjustment()
-                if vadj is not None:
-                    vadj.set_value(0)
-        except Exception as e:
-            dbg("docs/_pdf_refresh_text_view: suppressed: %s" % e)
-
-    def _on_pdf_text_toggled(self, btn):
-        if getattr(self, "_destroyed", False) or self._pdf_scroll is None:
-            return
-        active = bool(btn.get_active())
-        self._pdf_text_mode = active
-        if active:
-            if self._pdf_text_scroll is None:
-                view = Gtk.TextView()
-                spacing = getattr(self, "_conf_text_line_spacing", 0)
-                tscroll = build_text_view(view, "", "9", None, spacing)
-                tscroll.set_no_show_all(True)
-                self._pdf_text_view = view
-                self._pdf_text_scroll = tscroll
-                self._content.pack_start(tscroll, True, True, 0)
-                try:
-                    children = self._content.get_children()
-                    if self._pdf_scroll in children:
-                        pos = children.index(self._pdf_scroll) + 1
-                        self._content.reorder_child(tscroll, pos)
-                except Exception:
-                    pass
-            self._pdf_scroll.hide()
-            self._pdf_refresh_text_view()
-            self._pdf_text_scroll.set_no_show_all(False)
-            self._pdf_text_scroll.show_all()
-            self._pdf_text_scroll.set_no_show_all(True)
-        else:
-            if self._pdf_text_scroll is not None:
-                self._pdf_text_scroll.hide()
-            self._pdf_scroll.show()
-            cur = getattr(self, "_pdf_cur_page", 1) or 1
-            self._pdf_jump_to(cur)
 
     def _pdf_flash_status(self, msg):
         lbl = getattr(self, "_pdf_status_lbl", None)
@@ -837,34 +1138,12 @@ class DocsRendererMixin:
     def _on_pdf_copy_clicked(self, btn):
         if getattr(self, "_destroyed", False):
             return
-        text = ""
-        # In text selection mode, honor an explicit user selection first.
-        if (getattr(self, "_pdf_text_mode", False)
-                and getattr(self, "_pdf_text_view", None) is not None):
-            try:
-                buf = self._pdf_text_view.get_buffer()
-                if buf.get_has_selection():
-                    bounds = buf.get_selection_bounds()
-                    if bounds:
-                        text = buf.get_text(bounds[0], bounds[1], False)
-            except Exception:
-                text = ""
-        if not text:
-            idx = max(0, (getattr(self, "_pdf_cur_page", 1) or 1) - 1)
-            text = self._pdf_extract_page_text(idx)
-        if not text.strip():
-            self._pdf_flash_status(_("No text"))
+        sel = getattr(self, "_pdf_sel", None)
+        if sel is not None and sel.get("text"):
+            self._pdf_copy_text(sel["text"])
             return
-        try:
-            cb = Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD)
-            cb.set_text(text, -1)
-            try:
-                cb.store()
-            except Exception:
-                pass
-            self._pdf_flash_status(_("Copied"))
-        except Exception as e:
-            dbg("docs/_on_pdf_copy_clicked: suppressed: %s" % e)
+        idx = max(0, (getattr(self, "_pdf_cur_page", 1) or 1) - 1)
+        self._pdf_copy_text(self._pdf_extract_page_text(idx))
 
     # → REF DOC-DOC-8
     def _pdf_idle_step(self, doc, path, src_w, count, i, gen, invert=None):
@@ -879,22 +1158,21 @@ class DocsRendererMixin:
                 if (getattr(self, "_destroyed", False)
                         or gen != self._pdf_gen or self._pdf_box is None):
                     return False
-                pb = self._pdf_page_pixbuf(doc.get_page(i), src_w,
-                                           invert=invert)
-                img = Gtk.Image()
-                img.set_halign(Gtk.Align.CENTER)
-                img.set_valign(Gtk.Align.START)
-                self._pdf_box.pack_start(img, False, False, 0)
-                img.show()
+                page = doc.get_page(i)
+                pb = self._pdf_page_pixbuf(page, src_w, invert=invert)
+                pw_pt, ph_pt = page.get_size()
+                da = self._pdf_make_page_widget(i)
+                self._pdf_box.pack_start(da, False, False, 0)
+                da.show()
                 self._pdf_src.append(pb)
-                self._pdf_imgs.append(img)
+                self._pdf_imgs.append(da)
                 self._pdf_scaled.append(0)
+                self._pdf_page_sizes.append((float(pw_pt), float(ph_pt)))
                 # Scale only the new page – _apply_pdf_scale returns early
                 # via its width threshold if the panel width did not change.
                 self._pdf_scale_one(i, self._preview_width())
                 if (self._pdf_pending_jump is not None
-                        and i == self._pdf_pending_jump
-                        and not getattr(self, "_pdf_text_mode", False)):
+                        and i == self._pdf_pending_jump):
                     target_idx = self._pdf_pending_jump
                     self._pdf_pending_jump = None
                     self._pdf_scroll_to_index(target_idx)
@@ -949,18 +1227,24 @@ class DocsRendererMixin:
         # K14/P4: index-based – skip scale_simple when already at native
         # source dimensions (no upscaling).
         src = self._pdf_src[idx]
-        img = self._pdf_imgs[idx]
+        da = self._pdf_imgs[idx]
         sw, sh = src.get_width(), src.get_height()
         f = min(float(target) / sw, 1.0)   # never upscale
         w = max(1, int(sw * f))
         h = max(1, int(sh * f))
         if w == sw and h == sh:
-            img.set_from_pixbuf(src)
+            pb = src
         else:
-            img.set_from_pixbuf(
-                src.scale_simple(w, h, GdkPixbuf.InterpType.BILINEAR))
+            pb = src.scale_simple(w, h, GdkPixbuf.InterpType.BILINEAR)
+        da._pvw_pb = pb
+        da._pvw_disp_w = w
+        da._pvw_disp_h = h
+        da.set_size_request(w, h)
+        sel = getattr(self, "_pdf_sel", None)
+        if sel is not None and sel.get("page_idx") == idx:
+            self._pdf_sel_recompute_rects(sel)
         # K16: scaling inside the resize pass paints stale – force it.
-        img.queue_draw()
+        da.queue_draw()
         self._pdf_scaled[idx] = target
 
     # → REF DOC-DOC-11
@@ -1549,7 +1833,7 @@ class DocsRendererMixin:
         page.render_for_printing(cr)
 
 
-PREVIEWER_VERSION = "1.26.0"
+PREVIEWER_VERSION = "1.26.1"
 dbg("previewer_render_docs %s loaded (F31: PDF/office renderer; "
     "page caps and LibreOffice cache stay)"
     % PREVIEWER_VERSION)

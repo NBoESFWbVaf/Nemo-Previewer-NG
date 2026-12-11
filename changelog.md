@@ -9,6 +9,15 @@ All notable changes to the Nemo Previewer are documented in this file. Format: [
 - Repo cleanup (user decision): the flat module copies in the repository root are gone – the seven `previewer_*.py` modules, `REFERENCE.md` and `po/de.po` live only in the subfolder `nemo-previewer-modules/`, as in the 1.0.0 release tree. The root keeps the entry point `previewer.py`, the docs and the pot file. The INSTALL copy steps now source the modules and the translation catalog from the subfolder (they had referenced root paths that the 1.0.0 tree no longer had). No code change, no version bump – the deployment layout is untouched.
 - Repo cleanup (user decision, follow-up): the two unused duplicate copies `previewer_render_select.py` and `previewer_render_util.py` in `nemo-previewer-modules/` are gone. They were byte-identical leftovers of the module-split era, imported by nothing (the code imports `previewer_select` and `previewer_util`); both were verified byte-identical to the current 1.19.3 modules immediately before deletion, so nothing newer was lost. The real modules are untouched. No code change, no version bump – the deployment layout is untouched.
 
+## \[1.26.1\] – 2026-12-10
+
+### Changed / Removed
+
+- Direct on-page PDF text selection & copy (user feedback — replaced the separate text-layer view):
+  - Removed the separate `Gtk.TextView` text-layer toggle from `previewer_render_docs.py` and `previewer_panel.py`.
+  - Switched PDF pages to interactive `Gtk.DrawingArea` surfaces powered directly by Poppler's native selection API (`page.get_selected_region()` + `page.get_selected_text()`): drag directly over the rendered PDF page to highlight text in the GTK theme accent color, double-click to select a word, triple-click to select a line, press **Ctrl+C** / **Ctrl+A** / **Escape**, use the native right-click context menu (**Copy**, **Select all on page**, **Copy page text**), or paste via X11 middle-click primary selection.
+  - Updated header bar copy action and German translations (`nemo-previewer-ng.pot`, `nemo-previewer-ng-modules/po/de.po`).
+
 ## \[1.26.0\] – 2026-12-09
 
 ### Added

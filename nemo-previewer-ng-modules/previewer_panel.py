@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """
 nemo-previewer-ng
-previewer_panel.py – Version 1.26.0
+previewer_panel.py – Version 1.26.1
 
 Panel core: file-type dispatch, preview widgets and configuration;
 inherits the toolbar and renderer mixins and paints the panel
@@ -440,20 +440,19 @@ class PreviewPanel(PreviewToolbarMixin, MediaRendererMixin, DocsRendererMixin,
         self._image_gen = 0
         self._media_gen = 0
         self._pos_last_sec = -1
-        # F14 / 1.26.0: PDF page indicator, direct page jump & text mode state
+        # F14 / 1.26.1: PDF page indicator, direct page jump & native on-page selection
         self._pdf_doc = None
+        self._pdf_page_sizes = None
+        self._pdf_sel = None
+        self._pdf_ctx_menu = None
         self._pdf_page_label = None
         self._pdf_page_btn = None
         self._pdf_prev_btn = None
         self._pdf_next_btn = None
-        self._pdf_text_btn = None
         self._pdf_copy_btn = None
         self._pdf_status_lbl = None
         self._pdf_status_timer = 0
         self._pdf_jump_popover = None
-        self._pdf_text_scroll = None
-        self._pdf_text_view = None
-        self._pdf_text_mode = False
         self._pdf_pending_jump = None
         self._pdf_jumping = False
         self._pdf_count = 0
@@ -994,17 +993,16 @@ class PreviewPanel(PreviewToolbarMixin, MediaRendererMixin, DocsRendererMixin,
         self._pdf_box = None
         self._pdf_scroll = None
         self._pdf_doc = None
+        self._pdf_page_sizes = None
+        self._pdf_sel = None
+        self._pdf_ctx_menu = None
         self._pdf_last_w = 0
         self._pdf_page_label = None
         self._pdf_page_btn = None
         self._pdf_prev_btn = None
         self._pdf_next_btn = None
-        self._pdf_text_btn = None
         self._pdf_copy_btn = None
         self._pdf_status_lbl = None
-        self._pdf_text_scroll = None
-        self._pdf_text_view = None
-        self._pdf_text_mode = False
         self._pdf_pending_jump = None
         self._pdf_jumping = False
         if getattr(self, "_pdf_jump_popover", None) is not None:
@@ -1968,15 +1966,14 @@ class PreviewPanel(PreviewToolbarMixin, MediaRendererMixin, DocsRendererMixin,
         self._pdf_box = None
         self._pdf_scroll = None
         self._pdf_doc = None
+        self._pdf_page_sizes = None
+        self._pdf_sel = None
+        self._pdf_ctx_menu = None
         self._pdf_page_btn = None
         self._pdf_prev_btn = None
         self._pdf_next_btn = None
-        self._pdf_text_btn = None
         self._pdf_copy_btn = None
         self._pdf_status_lbl = None
-        self._pdf_text_scroll = None
-        self._pdf_text_view = None
-        self._pdf_text_mode = False
         self._pdf_pending_jump = None
         self._pdf_jumping = False
         if getattr(self, "_pdf_jump_popover", None) is not None:
@@ -2846,7 +2843,7 @@ class PreviewPanel(PreviewToolbarMixin, MediaRendererMixin, DocsRendererMixin,
             dbg("panel/_update_rec_dot: suppressed: %s" % e)
 
 
-PREVIEWER_VERSION = "1.26.0"
+PREVIEWER_VERSION = "1.26.1"
 dbg("previewer_panel %s loaded (F28/F29/F31 core: dispatch, helpers, "
     "config; renderers and toolbar as mixins)"
     % PREVIEWER_VERSION)
