@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """
 nemo-previewer-ng
-previewer_render_text.py – Version 1.28.2
+previewer_render_text.py – Version 1.28.3
 
 Text renderers: plain text and source code, structured data
 (JSON/YAML/XML/TOML), Markdown, e-mail, e-books, vCards and the font
@@ -7180,7 +7180,7 @@ def _yaml_parse_block(lines, idx, expected_indent, depth):
     return _yaml_parse_scalar(txt), idx + 1
 
 
-PREVIEWER_VERSION = "1.28.2"
+PREVIEWER_VERSION = "1.28.3"
 dbg("previewer_render_text %s loaded (F31: text/markdown/EML/e-book/font; "
     "F7: vCard contact card; F44: syntax highlighting via source_path; "
     "F8: CSV table; F6: SQLite overview; F52: ICS events; "

@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """
 nemo-previewer-ng
-previewer_select.py – Version 1.28.2
+previewer_select.py – Version 1.28.3
 
 Selection detection: reads the currently selected file from the
 Nemo view via selection signals, vtable access and GTK/ATK
@@ -32,6 +32,7 @@ from previewer_util import dbg, diag, VERBOSE_DIAG, type_name, walk
 # P3: pre-bind C function types and PyCapsule helpers once at module
 # load instead of allocating ctypes type objects on every poll tick.
 _C_PTR_TO_PTR_FN = ctypes.CFUNCTYPE(ctypes.c_void_p, ctypes.c_void_p)
+_C_PTR_TO_INT_FN = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p)
 _PYCAPSULE_FUNCS = None
 _NEMO_VIEW_GTYPE = None
 _SIGNAL_CACHE = {}
@@ -148,6 +149,7 @@ def _native_vtable_api():
             "peek_offset": parent_size + 12 * ptr_size,
             # NemoFileInfoInterface: interface head (2 pointers), then
             # is_gone/get_name/get_uri.
+            "iface_is_gone_off": 2 * ptr_size,
             "iface_name_off": 3 * ptr_size,
             "iface_uri_off": 4 * ptr_size,
         }
@@ -241,6 +243,26 @@ def _uri_parent_dir(uri):
     return None
 
 
+def _iface_file_is_gone(api, file_ptr, ranges=None):
+    try:
+        file_class = _read_cptr(file_ptr)
+        if not file_class:
+            return True
+        iface = api["iface_peek"](file_class, api["iface_gtype"])
+        if not iface:
+            return False
+        if ranges is None:
+            ranges = _nemo_addr_ranges()
+        if ranges is None:
+            return False
+        gone_ptr = _read_cptr(iface, api["iface_is_gone_off"])
+        if gone_ptr and _ptr_in_nemo(ranges, gone_ptr):
+            return bool(_C_PTR_TO_INT_FN(gone_ptr)(file_ptr))
+    except Exception:
+        return False
+    return False
+
+
 def _iface_file_uri(api, file_ptr, ranges=None):
     try:
         file_class = _read_cptr(file_ptr)
@@ -298,6 +320,8 @@ def _iface_file_name(api, file_ptr, ranges=None):
 # → REF SEL-DOC-8
 def _vtable_selection_info(view):
     global _NATIVE_VTABLE_BROKEN, _VTABLE_GUARD_WARNED
+    if not is_widget_alive(view):
+        return None, None, False
     api = _native_vtable_api()
     if api is None:
         return None, None, False
@@ -379,6 +403,12 @@ def _vtable_selection_info(view):
                         "disabled")
                 _NATIVE_VTABLE_BROKEN = True
                 return None, None, False
+            # 1.28.3: skip invalidated NemoFile entries during F5 reload
+            # or pane teardown before calling get_name/get_uri via ctypes.
+            if _iface_file_is_gone(api, data, ranges=ranges):
+                node = _read_cptr(node, ptr_size)
+                limit += 1
+                continue
             # 0.9.1: name/URI via the shared interface helper
             # (previously implemented identically inline).
             name = _iface_file_name(api, data, ranges=ranges)
@@ -600,8 +630,36 @@ def is_nemo_view(w):
 
 # --- Dual-Pane (F3) view discovery & active-pane resolution (1.28.0) ------
 
+def is_widget_attached(widget):
+    """Return True if widget is a live, parented Gtk.Widget not in destruction."""
+    if widget is None or not isinstance(widget, Gtk.Widget):
+        return False
+    try:
+        if widget.in_destruction():
+            return False
+        return widget.get_parent() is not None
+    except Exception:
+        return False
+
+
+def is_widget_alive(widget):
+    """Return True if widget is mapped, realized, parented and not in destruction."""
+    if not is_widget_attached(widget):
+        return False
+    try:
+        return bool(widget.get_mapped() and widget.get_realized())
+    except Exception:
+        return False
+
+
 def _widget_in_subtree(widget, ancestor):
     if widget is None or ancestor is None:
+        return False
+    try:
+        if (isinstance(widget, Gtk.Widget) and widget.in_destruction()) or (
+                isinstance(ancestor, Gtk.Widget) and ancestor.in_destruction()):
+            return False
+    except Exception:
         return False
     if widget is ancestor:
         return True
@@ -614,6 +672,8 @@ def _widget_in_subtree(widget, ancestor):
             if cur is ancestor:
                 return True
             try:
+                if isinstance(cur, Gtk.Widget) and cur.in_destruction():
+                    return False
                 cur = cur.get_parent()
             except Exception:
                 return False
@@ -626,6 +686,11 @@ def view_pane(widget):
     cur = widget
     steps = 0
     while cur is not None and steps < 64:
+        try:
+            if isinstance(cur, Gtk.Widget) and cur.in_destruction():
+                return None
+        except Exception:
+            return None
         name = type_name(cur)
         if name == "NemoWindowPane":
             return cur
@@ -647,6 +712,11 @@ def view_slot(widget):
     nb_page = None
     steps = 0
     while cur is not None and steps < 64:
+        try:
+            if isinstance(cur, Gtk.Widget) and cur.in_destruction():
+                return None
+        except Exception:
+            return None
         name = type_name(cur)
         if name == "NemoWindowSlot" or "windowslot" in name.lower():
             return cur
@@ -665,11 +735,15 @@ def view_slot(widget):
 
 def is_pane_inactive(widget):
     """Return True if Nemo marked this view's pane with nemo-inactive-pane."""
+    if widget is None:
+        return False
     pane = view_pane(widget)
     cur = widget
     steps = 0
     while cur is not None and steps < 32:
         try:
+            if isinstance(cur, Gtk.Widget) and cur.in_destruction():
+                return True
             ctx = cur.get_style_context()
             if ctx is not None and ctx.has_class("nemo-inactive-pane"):
                 return True
@@ -686,9 +760,14 @@ def is_pane_inactive(widget):
 
 
 def find_views(window):
-    """Return all currently mapped and realized NemoView widgets in window."""
+    """Return all currently live, mapped, realized NemoView widgets in window."""
     views = []
     seen = set()
+    try:
+        if isinstance(window, Gtk.Widget) and window.in_destruction():
+            return views
+    except Exception:
+        return views
     try:
         for w in walk(window):
             if not is_nemo_view(w):
@@ -696,12 +775,9 @@ def find_views(window):
             wid = id(w)
             if wid in seen:
                 continue
-            try:
-                if w.get_mapped() and w.get_realized():
-                    seen.add(wid)
-                    views.append(w)
-            except Exception:
-                continue
+            if is_widget_alive(w):
+                seen.add(wid)
+                views.append(w)
     except Exception as e:
         dbg("select/find_views: suppressed: %s" % e)
     return views
@@ -711,6 +787,8 @@ def find_active_view(window, current_view=None, views=None):
     """Resolve the active NemoView (supports single-pane and F3 dual-pane)."""
     if views is None:
         views = find_views(window)
+    else:
+        views = [v for v in views if is_widget_alive(v)]
     if not views:
         return None
     if len(views) == 1:
@@ -719,6 +797,8 @@ def find_active_view(window, current_view=None, views=None):
     # 1. Focused widget inside a view or inside its enclosing NemoWindowPane.
     try:
         focus = window.get_focus()
+        if focus is not None and focus.in_destruction():
+            focus = None
     except Exception:
         focus = None
     if focus is not None:
@@ -739,24 +819,26 @@ def find_active_view(window, current_view=None, views=None):
         return active_by_css[0]
 
     # 3. Sticky active view (keeps active pane when focus is in preview panel).
-    if current_view is not None and current_view in views:
+    if current_view is not None and is_widget_alive(current_view) and current_view in views:
         return current_view
 
     return views[0]
 
 
 def pane_side_for_view(view, views, window=None):
-    """Return 'left' or 'right' in Dual-Pane (2+ views), else None."""
-    if view is None or not views or len(views) < 2:
+    """Return 'left' or 'right' in Dual-Pane (2+ live views), else None."""
+    live_views = [v for v in (views or []) if is_widget_alive(v)]
+    if view is None or len(live_views) < 2 or view not in live_views:
         return None
     xs = []
-    for idx, v in enumerate(views):
+    for idx, v in enumerate(live_views):
         x = None
         if window is not None:
             try:
-                res = v.translate_coordinates(window, 0, 0)
-                if isinstance(res, tuple) and len(res) >= 2:
-                    x = res[0]
+                if not window.in_destruction():
+                    res = v.translate_coordinates(window, 0, 0)
+                    if isinstance(res, tuple) and len(res) >= 2:
+                        x = res[0]
             except Exception:
                 x = None
         if x is None:
@@ -791,6 +873,8 @@ class SelectionReader:
 
     @staticmethod
     def read_with_dir(view, dir_path):
+        if not is_widget_alive(view):
+            return None, dir_path, None
         vtype = type_name(view)
         vtable_dir = [None]
 
@@ -1146,5 +1230,5 @@ class SelectionReader:
 
 
 # Version: checked at load time by the entry point (previewer.py).
-PREVIEWER_VERSION = "1.28.2"
+PREVIEWER_VERSION = "1.28.3"
 dbg("previewer_select %s loaded" % PREVIEWER_VERSION)

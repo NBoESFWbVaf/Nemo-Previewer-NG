@@ -356,6 +356,76 @@ Fetches window._previewer_state, or creates PanelState(window), attaches destroy
 Returns the Nemo plugin name and translated description string in Nemo's 'name:::desc:::' format.
 ```
 
+### ENT-DOC-33 – Docstring: \_prune\_toggle\_btns
+
+- **Module:** previewer.py
+- **Location:** `PanelState._prune_toggle_btns(self)`
+- **Reason:** 1.28.3 Dual-Pane – removes destroyed or detached toolbar toggle entries.
+
+```text
+Drops any toggle_btns entries whose host toolbar or button is in destruction or detached and refreshes self.toggle_btn.
+```
+
+### ENT-DOC-34 – Docstring: \_find\_target\_toolbars
+
+- **Module:** previewer.py
+- **Location:** `PanelState._find_target_toolbars(self)`
+- **Reason:** 1.28.3 Dual-Pane – discovers every live NemoToolbar across panes.
+
+```text
+Scans self.window (excluding aux_shell and destroying widgets) and returns all live Nemo main Gtk.Toolbar widgets so both left and right F3 panes receive a toggle button.
+```
+
+### ENT-DOC-35 – Docstring: \_register\_existing\_toggle
+
+- **Module:** previewer.py
+- **Location:** `PanelState._register_existing_toggle(self, host, btn)`
+- **Reason:** 1.28.3 Dual-Pane – re-adopts an already attached toolbar toggle button.
+
+```text
+Registers an existing attached toggle button under self.toggle_btns[host] and syncs its active state to aux_shell visibility without re-triggering toggled.
+```
+
+### ENT-DOC-36 – Docstring: \_on\_toggle\_btn\_destroyed / \_on\_toggle\_host\_destroyed
+
+- **Module:** previewer.py
+- **Location:** `PanelState._on_toggle_btn_destroyed`, `PanelState._on_toggle_host_destroyed`
+- **Reason:** 1.28.3 Dual-Pane – cleans up toolbar toggle references when a pane closes.
+
+```text
+Removes closed or destroyed host toolbars and toggle buttons from self.toggle_btns and clears host._previewer_toggle.
+```
+
+### ENT-DOC-37 – Docstring: \_cache\_slot\_pane\_dir
+
+- **Module:** previewer.py
+- **Location:** `_cache_slot_pane_dir(st, slot, pane, dir_path)` (module level)
+- **Reason:** 1.28.3 Dual-Pane – destroy-safe slot/pane directory caching.
+
+```text
+Stores dir_path in st.slot_dirs and st.pane_dirs for live attached widgets and attaches one-time destroy cleanup handlers so closed panes never pin dead widgets.
+```
+
+### ENT-DOC-38 – Docstring: \_live\_tracked\_views
+
+- **Module:** previewer.py
+- **Location:** `_live_tracked_views(st)` (module level)
+- **Reason:** 1.28.3 Dual-Pane – filters st.tracked_views to live views only.
+
+```text
+Returns only those tracked NemoView widgets currently passing is_widget_alive(), avoiding access to views mid-destruction.
+```
+
+### ENT-DOC-39 – Docstring: \_untrack\_view / \_on\_view\_destroyed
+
+- **Module:** previewer.py
+- **Location:** `_untrack_view(st, view)`, `_on_view_destroyed(view, st)` (module level)
+- **Reason:** 1.28.3 Dual-Pane – immediate teardown when a pane's NemoView is destroyed.
+
+```text
+Disconnects all handlers for a closing or vanished NemoView, clears st.view if it matched, updates the pane indicator, and schedules an idle refresh for remaining panes.
+```
+
 ---
 
 ## Panel core (PAN)
@@ -1595,6 +1665,26 @@ Strips whitespace, rejects path separators/NUL/dot-segments (1.28.2), deduplicat
 
 ```text
 Calls _vtable_selection_info(view), logs unexpected errors once, and returns (filtered_names, vtable_dir) or (None, None) when unsupported.
+```
+
+### SEL-DOC-39 – Docstring: \_iface\_file\_is\_gone
+
+- **Module:** previewer\_select.py
+- **Location:** `\_iface\_file\_is\_gone` (module level)
+- **Reason:** 1.28.3 – skips invalidated NemoFile entries during F5 reload or pane teardown.
+
+```text
+Calls wild-call-guarded NemoFileInfo.is_gone() on a validated NemoFile pointer and returns True when the file object is already gone.
+```
+
+### SEL-DOC-40 – Docstring: is\_widget\_attached / is\_widget\_alive
+
+- **Module:** previewer\_select.py
+- **Location:** `is\_widget\_attached`, `is\_widget\_alive` (module level)
+- **Reason:** 1.28.3 – central GTK widget liveness guards against in-destruction access.
+
+```text
+is_widget_attached verifies a parented Gtk.Widget is not in destruction; is_widget_alive additionally requires get_mapped() and get_realized().
 ```
 
 ---

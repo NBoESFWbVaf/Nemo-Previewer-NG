@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """
 nemo-previewer-ng
-previewer.py – Version 1.28.2
+previewer.py – Version 1.28.3
 
 Entry point and Nemo integration: injects the preview panel into
 every Nemo window (single-pane and F3 dual-pane), loads the seven
@@ -51,7 +51,7 @@ dbg("Module dir: %s"
 from previewer_select import (
     find_view, find_views, find_active_view,
     view_slot, view_pane, is_pane_inactive, pane_side_for_view,
-    _widget_in_subtree,
+    is_widget_alive, is_widget_attached, _widget_in_subtree,
     selection_signals, SelectionReader,
     _atk_children, _dump_widget_tree,
 )
@@ -59,7 +59,7 @@ from previewer_panel import PreviewPanel
 
 # PREVIEWER_VERSION must be identical in all eight modules; the entry
 # point checks loaded modules and warns about outdated copies.
-PREVIEWER_VERSION = "1.28.2"
+PREVIEWER_VERSION = "1.28.3"
 import previewer_util
 import previewer_select
 import previewer_panel
@@ -107,6 +107,11 @@ class PanelState:
         self.none_dbg_at = 0
         self._a11y_dumps = 0
         self.toggle_btn = None
+        # 1.28.3: in F3 Dual-Pane each NemoWindowPane owns its own
+        # NemoToolbar/GtkToolbar; keep one synced toggle button per live
+        # host toolbar so clicking into the right pane never hides the icon.
+        self.toggle_btns = {}
+        self._syncing_toggle = False
         self.hpaned.connect("size-allocate", self._on_size_allocate)
         # F46 X (0.34.1): paint the Paned handle window – in light mode
         # the left edge otherwise showed black.
@@ -124,29 +129,71 @@ class PanelState:
         except Exception as e:
             dbg("previewer/PanelState: set-focus connect suppressed: %s" % e)
 
+    def _prune_toggle_btns(self):
+        for host, btn in list(self.toggle_btns.items()):
+            alive = False
+            try:
+                if (host is not None and btn is not None
+                        and not host.in_destruction()
+                        and not btn.in_destruction()
+                        and btn.get_parent() is host):
+                    alive = True
+            except Exception:
+                alive = False
+            if not alive:
+                self.toggle_btns.pop(host, None)
+        self.toggle_btn = next(iter(self.toggle_btns.values()), None)
+
+    def _find_target_toolbars(self):
+        """Return all live Nemo main Gtk.Toolbar widgets in the window."""
+        all_bars = []
+        preferred = []
+        aux_shell = getattr(self.panel, "aux_shell", None)
+
+        def _scan(widget):
+            if widget is None or widget is aux_shell:
+                return
+            try:
+                if isinstance(widget, Gtk.Widget) and widget.in_destruction():
+                    return
+            except Exception:
+                return
+            if isinstance(widget, Gtk.Toolbar):
+                all_bars.append(widget)
+                in_nemo_tb = False
+                cur = widget
+                steps = 0
+                while cur is not None and steps < 8:
+                    if type_name(cur) == "NemoToolbar":
+                        in_nemo_tb = True
+                        break
+                    try:
+                        cur = cur.get_parent()
+                    except Exception:
+                        break
+                    steps += 1
+                if in_nemo_tb or self._pos_after_view_buttons(widget) >= 0:
+                    preferred.append(widget)
+                return
+            if isinstance(widget, Gtk.Container):
+                try:
+                    children = widget.get_children()
+                except Exception:
+                    return
+                for child in children:
+                    _scan(child)
+
+        _scan(self.window)
+        return preferred if preferred else all_bars
+
     # → REF ENT-DOC-2
     def _install_toolbar_toggle(self):
-        # Idempotent: reconciliation may run repeatedly; a button
-        # already packed and attached is never added twice. → REF ENT-TOGGLE-1
-        if self.toggle_btn is not None:
-            try:
-                if self.toggle_btn.get_parent() is not None:
-                    return
-            except Exception:
-                return
-            self.toggle_btn = None
-        existing = getattr(self.window, "_previewer_toggle", None)
-        if existing is not None:
-            try:
-                if existing.get_parent() is not None:
-                    self.toggle_btn = existing
-                    return
-            except Exception:
-                return
-            try:
-                self.window._previewer_toggle = None
-            except Exception:
-                pass
+        # Idempotent across single-pane and F3 Dual-Pane: every live
+        # NemoToolbar (left & right pane) gets its own synced toggle button
+        # so switching focus between panes never hides the icon (→ REF ENT-TOGGLE-1).
+        if self.destroyed:
+            return
+        self._prune_toggle_btns()
         icon = pick_icon(("builder-view-right-pane-symbolic",
                           "view-right-pane", "sidebar-show-symbolic",
                           "sidebar-symbolic"), "pan-end-symbolic")
@@ -157,43 +204,123 @@ class PanelState:
         except Exception:
             bar = None
         if isinstance(bar, Gtk.HeaderBar):
+            try:
+                if bar.in_destruction():
+                    return
+            except Exception:
+                return
+            if bar in self.toggle_btns:
+                return
+            existing = getattr(bar, "_previewer_toggle", None)
+            if existing is not None:
+                try:
+                    if (not existing.in_destruction()
+                            and existing.get_parent() is bar):
+                        self._register_existing_toggle(bar, existing)
+                        return
+                except Exception:
+                    pass
+                try:
+                    bar._previewer_toggle = None
+                except Exception:
+                    pass
             btn = Gtk.ToggleButton()
             btn.set_image(Gtk.Image.new_from_icon_name(
                 icon, Gtk.IconSize.BUTTON))
             btn.set_relief(Gtk.ReliefStyle.NONE)
-            self._pack_toggle(btn, icon, "title bar",
+            self._pack_toggle(btn, bar, icon, "title bar",
                               lambda b: bar.pack_end(b))
             return
-        # Route 2: classic Nemo – the view buttons sit in a GtkToolbar
-        # (NemoToolbar is a GtkBox around it); insert right after them.
-        toolbar = self._find_first_widget(
-            self.window, lambda w: isinstance(w, Gtk.Toolbar))
-        if toolbar is None:
-            dbg("Preview toggle: no HeaderBar or GtkToolbar "
-                "found – Ctrl+Alt+P only")
+        # Route 2: classic Nemo – each NemoWindowPane owns a NemoToolbar
+        # wrapping a GtkToolbar; install a synced button in every live one.
+        toolbars = self._find_target_toolbars()
+        if not toolbars:
+            if not self.toggle_btns:
+                dbg("Preview toggle: no HeaderBar or GtkToolbar "
+                    "found – Ctrl+Alt+P only")
             return
-        btn = Gtk.ToggleToolButton()
-        btn.set_icon_name(icon)
-        pos = self._pos_after_view_buttons(toolbar)
-        self._pack_toggle(btn, icon, "toolbar",
-                           lambda b: toolbar.insert(b, pos))
+        for toolbar in toolbars:
+            if toolbar in self.toggle_btns:
+                continue
+            existing = getattr(toolbar, "_previewer_toggle", None)
+            if existing is not None:
+                try:
+                    if (not existing.in_destruction()
+                            and existing.get_parent() is toolbar):
+                        self._register_existing_toggle(toolbar, existing)
+                        continue
+                except Exception:
+                    pass
+                try:
+                    toolbar._previewer_toggle = None
+                except Exception:
+                    pass
+            btn = Gtk.ToggleToolButton()
+            btn.set_icon_name(icon)
+            pos = self._pos_after_view_buttons(toolbar)
+            self._pack_toggle(
+                btn, toolbar, icon, "toolbar",
+                lambda b, _tb=toolbar, _p=pos: _tb.insert(b, _p))
+
+    def _register_existing_toggle(self, host, btn):
+        self.toggle_btns[host] = btn
+        self.toggle_btn = btn
+        try:
+            visible = bool(self.panel.aux_shell.get_visible())
+            if btn.get_active() != visible:
+                self._syncing_toggle = True
+                try:
+                    btn.set_active(visible)
+                finally:
+                    self._syncing_toggle = False
+        except Exception as e:
+            dbg("previewer/_register_existing_toggle: suppressed: %s" % e)
 
     # → REF ENT-DOC-3
-    def _pack_toggle(self, btn, icon, where, pack):
+    def _pack_toggle(self, btn, host, icon, where, pack):
         btn.set_tooltip_text(_("Preview side panel (Ctrl+Alt+P)"))
         # F40: sync the initial state – notify::visible only fires on
         # change; set_active before connecting triggers nothing (→ REF ENT-TOGGLE-1).
-        btn.set_active(self.panel.aux_shell.get_visible())
+        self._syncing_toggle = True
+        try:
+            btn.set_active(self.panel.aux_shell.get_visible())
+        finally:
+            self._syncing_toggle = False
         btn.connect("toggled", self._on_toolbar_toggle)
+        btn.connect("destroy", self._on_toggle_btn_destroyed, host)
+        if not getattr(host, "_previewer_tb_cleanup", False):
+            try:
+                host._previewer_tb_cleanup = True
+                host.connect("destroy", self._on_toggle_host_destroyed)
+            except Exception:
+                pass
+        self.toggle_btns[host] = btn
         self.toggle_btn = btn
         pack(btn)
         try:
+            host._previewer_toggle = btn
             self.window._previewer_toggle = btn
         except Exception as e:
             dbg("previewer/_pack_toggle: suppressed: %s" % e)
         btn.show()
-        dbg("Preview toggle placed in Nemo's %s (icon: %s)"
-            % (where, icon))
+        dbg("Preview toggle placed in Nemo's %s (icon: %s, total: %d)"
+            % (where, icon, len(self.toggle_btns)))
+
+    def _on_toggle_btn_destroyed(self, btn, host):
+        if self.toggle_btns.get(host) is btn:
+            self.toggle_btns.pop(host, None)
+        try:
+            if getattr(host, "_previewer_toggle", None) is btn:
+                host._previewer_toggle = None
+        except Exception:
+            pass
+        if self.toggle_btn is btn:
+            self.toggle_btn = next(iter(self.toggle_btns.values()), None)
+
+    def _on_toggle_host_destroyed(self, host):
+        removed = self.toggle_btns.pop(host, None)
+        if removed is not None and self.toggle_btn is removed:
+            self.toggle_btn = next(iter(self.toggle_btns.values()), None)
 
     # → REF ENT-DOC-4
     def _find_first_widget(self, widget, pred):
@@ -234,7 +361,7 @@ class PanelState:
 
     # → REF ENT-DOC-7
     def _on_toolbar_toggle(self, btn):
-        if self.destroyed:
+        if self.destroyed or self._syncing_toggle:
             return
         # F66: the toggle switches the whole shell (preview column
         # plus aux column), never the panel alone.
@@ -249,8 +376,17 @@ class PanelState:
             return
         try:
             visible = bool(panel.get_visible())
-            if self.toggle_btn is not None:
-                self.toggle_btn.set_active(visible)
+            self._prune_toggle_btns()
+            self._syncing_toggle = True
+            try:
+                for btn in list(self.toggle_btns.values()):
+                    try:
+                        if not btn.in_destruction() and btn.get_active() != visible:
+                            btn.set_active(visible)
+                    except Exception:
+                        pass
+            finally:
+                self._syncing_toggle = False
             if visible:
                 # P3: selection polling pauses while hidden; catch up
                 # immediately when the user shows the panel again.
@@ -292,9 +428,35 @@ def _uri_to_dir(uri):
             return None
 
 
+def _cache_slot_pane_dir(st, slot, pane, dir_path):
+    """Cache dir_path on live slot/pane widgets with automatic destroy cleanup."""
+    if not dir_path or st.destroyed:
+        return
+    if slot is not None and is_widget_attached(slot):
+        st.slot_dirs[slot] = dir_path
+        if not getattr(slot, "_previewer_slot_cleanup", False):
+            try:
+                slot._previewer_slot_cleanup = True
+                slot.connect(
+                    "destroy",
+                    lambda w, _st=st: _st.slot_dirs.pop(w, None))
+            except Exception:
+                pass
+    if pane is not None and is_widget_attached(pane):
+        st.pane_dirs[pane] = dir_path
+        if not getattr(pane, "_previewer_pane_cleanup", False):
+            try:
+                pane._previewer_pane_cleanup = True
+                pane.connect(
+                    "destroy",
+                    lambda w, _st=st: _st.pane_dirs.pop(w, None))
+            except Exception:
+                pass
+
+
 def _register_crowbar_dir(st, crowbar, dir_path):
     """Associate a Nemo location crowbar's slot & pane with its folder path."""
-    if not dir_path:
+    if not dir_path or st.destroyed or not is_widget_attached(crowbar):
         return None, None
     try:
         crowbar._previewer_dir = dir_path
@@ -310,49 +472,40 @@ def _register_crowbar_dir(st, crowbar, dir_path):
         except Exception:
             pass
     slot = view_slot(crowbar)
-    if slot is not None:
-        st.slot_dirs[slot] = dir_path
-        if not getattr(slot, "_previewer_slot_cleanup", False):
-            try:
-                slot._previewer_slot_cleanup = True
-                slot.connect(
-                    "destroy",
-                    lambda w, _st=st: _st.slot_dirs.pop(w, None))
-            except Exception:
-                pass
     pane = view_pane(crowbar)
-    if pane is not None:
-        st.pane_dirs[pane] = dir_path
-        if not getattr(pane, "_previewer_pane_cleanup", False):
-            try:
-                pane._previewer_pane_cleanup = True
-                pane.connect(
-                    "destroy",
-                    lambda w, _st=st: _st.pane_dirs.pop(w, None))
-            except Exception:
-                pass
+    _cache_slot_pane_dir(st, slot, pane, dir_path)
     return slot, pane
+
+
+def _live_tracked_views(st):
+    """Return currently live views from st.tracked_views without touching dying ones."""
+    return [v for v in list(st.tracked_views.keys()) if is_widget_alive(v)]
 
 
 def _resolve_dir_for_view(st, view):
     """Resolve the folder path for a specific NemoView (supports Dual-Pane)."""
-    if view is not None:
+    if view is not None and is_widget_alive(view):
         slot = view_slot(view)
         if slot is not None:
             d = st.slot_dirs.get(slot)
             if d:
                 return d
-            for cb, d in list(st.crowbar_dirs.items()):
-                if _widget_in_subtree(cb, slot):
+            for cb, d in reversed(list(st.crowbar_dirs.items())):
+                if is_widget_attached(cb) and _widget_in_subtree(cb, slot):
                     return d
         pane = view_pane(view)
         if pane is not None:
             d = st.pane_dirs.get(pane)
             if d:
                 return d
-            for cb, d in list(st.crowbar_dirs.items()):
-                if _widget_in_subtree(cb, pane):
+            for cb, d in reversed(list(st.crowbar_dirs.items())):
+                if is_widget_attached(cb) and _widget_in_subtree(cb, pane):
                     return d
+        # In Dual-Pane, never feed the OTHER pane's shared st.dir_path into
+        # fallback readers when this view's folder is not yet known; let
+        # vtable get_uri() or the pane's own crowbar supply it.
+        if len(_live_tracked_views(st)) >= 2:
+            return None
     return st.dir_path
 
 
@@ -368,25 +521,70 @@ def _update_pane_side(st, active_view, views):
 def _disconnect_handlers(handlers):
     for obj, hid in handlers:
         try:
+            if obj is None or not hid:
+                continue
             if obj.handler_is_connected(hid):
                 obj.disconnect(hid)
         except Exception as e:
             dbg("previewer/_disconnect_handlers: suppressed: %s" % e)
 
 
+def _untrack_view(st, view):
+    """Disconnect all handlers for a view and drop any stale st.view pointer."""
+    handlers = st.tracked_views.pop(view, None)
+    if handlers:
+        _disconnect_handlers(handlers)
+    if st.view is view:
+        st.view = None
+
+
+def _on_view_destroyed(view, st):
+    """Clean up immediately when Nemo destroys a pane's NemoView (e.g. F3 close)."""
+    _untrack_view(st, view)
+    if st.destroyed:
+        return
+    try:
+        remaining = _live_tracked_views(st)
+        if st.view is None and remaining:
+            st.view = remaining[0]
+        _update_pane_side(st, st.view, remaining)
+        _refresh_soon(st)
+    except Exception as e:
+        dbg("previewer/_on_view_destroyed: suppressed: %s" % e)
+
+
 def _sync_tracked_views(st, views):
-    """Keep selection signals connected to ALL mapped NemoViews (single & F3)."""
-    live_set = set(views)
+    """Keep selection signals connected to ALL live mapped NemoViews (single & F3)."""
+    live_views = [v for v in views if is_widget_alive(v)]
+    live_set = set(live_views)
     for old_v in list(st.tracked_views.keys()):
-        if old_v not in live_set:
-            _disconnect_handlers(st.tracked_views.pop(old_v, []))
-    for v in views:
-        if v not in st.tracked_views:
+        if old_v not in live_set or not is_widget_alive(old_v):
+            _untrack_view(st, old_v)
+    added_any = False
+    for v in live_views:
+        existing = st.tracked_views.get(v)
+        # Connect new views, and retry once if a newly created F3 view only
+        # had its destroy hook attached before inner widgets were mapped.
+        if existing is None or len(existing) <= 1:
+            if existing is not None:
+                _disconnect_handlers(existing)
+            handlers = []
             try:
-                st.tracked_views[v] = _connect_view_signals(st, v)
+                dhid = v.connect("destroy", _on_view_destroyed, st)
+                handlers.append((v, dhid))
+            except Exception as e:
+                dbg("previewer/_sync_tracked_views: destroy hook suppressed: %s" % e)
+            try:
+                handlers.extend(_connect_view_signals(st, v))
             except Exception:
                 traceback.print_exc()
-                st.tracked_views[v] = []
+            st.tracked_views[v] = handlers
+            if existing is None:
+                added_any = True
+    if added_any:
+        # 1.28.3: when F3 opens a second NemoWindowPane with its own
+        # NemoToolbar, install the synced toggle button immediately.
+        st._install_toolbar_toggle()
 
 
 def _on_window_focus(window, focus_widget, st):
@@ -394,11 +592,13 @@ def _on_window_focus(window, focus_widget, st):
     if st.destroyed or focus_widget is None:
         return
     try:
+        if isinstance(focus_widget, Gtk.Widget) and focus_widget.in_destruction():
+            return
         # Clicking inside our own preview panel must never alter active pane.
         if _widget_in_subtree(focus_widget, st.panel.aux_shell):
             return
         matched = None
-        tracked = list(st.tracked_views.keys())
+        tracked = _live_tracked_views(st)
         for v in tracked:
             if _widget_in_subtree(focus_widget, v):
                 matched = v
@@ -415,13 +615,16 @@ def _on_window_focus(window, focus_widget, st):
             if matched is not st.view:
                 st.view = matched
                 _update_pane_side(st, matched, tracked)
+                st._install_toolbar_toggle()
                 dbg("Dual-Pane focus switched to %s (%s)"
                     % (type_name(matched), st.pane_side or "single"))
                 _refresh_soon(st)
+            elif len(tracked) >= 2:
+                st._install_toolbar_toggle()
             return
         # Brand-new F3 pane may receive focus before the next poll tick.
-        if st.hpaned.get_parent() is not None and _widget_in_subtree(
-                focus_widget, st.hpaned):
+        if (is_widget_attached(st.hpaned)
+                and _widget_in_subtree(focus_widget, st.hpaned)):
             _refresh_soon(st)
     except Exception as e:
         dbg("previewer/_on_window_focus: suppressed: %s" % e)
@@ -431,15 +634,15 @@ def _live_view(st):
     # 1.28.0: resolve the active NemoView across single-pane and F3 dual-pane
     # and keep signal tracking synchronized across all mapped views.
     views = find_views(st.window)
+    _sync_tracked_views(st, views)
     if views:
-        _sync_tracked_views(st, views)
         active = find_active_view(
             st.window, current_view=st.view, views=views)
         if active is not None:
             st.view = active
             _update_pane_side(st, active, views)
             return active
-    return find_view(st.window)
+    return None
 
 
 # → REF ENT-DOC-10
@@ -604,32 +807,40 @@ def _connect_view_signals(st, view):
     handlers = []
 
     def _on_view_signal(_w, _s, _v=view):
+        if st.destroyed or not is_widget_alive(_v):
+            return
         diag("Signal %s received (%s)" % (_s, type_name(_w)))
-        # In Dual-Pane (F3), promote the signaling view if it is active
-        # (has focus or is not marked nemo-inactive-pane), so clicking in
-        # the second pane switches preview immediately while background
-        # reloads in the inactive pane do not steal focus.
-        if len(st.tracked_views) <= 1:
+        # In Dual-Pane (F3), promote the signaling view only if it holds
+        # focus or is the sole pane without nemo-inactive-pane; background
+        # reloads in the inactive pane never steal st.view. Still schedule
+        # _refresh_soon so a click whose selection-changed fires just before
+        # set-focus settles onto the newly focused pane at idle.
+        live_tracked = _live_tracked_views(st)
+        if len(live_tracked) <= 1:
             st.view = _v
+            _update_pane_side(st, _v, live_tracked)
         else:
             try:
                 focus = st.window.get_focus()
+                if focus is not None and focus.in_destruction():
+                    focus = None
             except Exception:
                 focus = None
             in_focus = (focus is not None and _widget_in_subtree(focus, _v))
-            if in_focus or not is_pane_inactive(_v):
-                if st.view is not _v:
-                    st.view = _v
-                    _update_pane_side(
-                        st, _v, list(st.tracked_views.keys()))
+            promote = in_focus
+            if not promote:
+                active_by_css = [v for v in live_tracked
+                                 if not is_pane_inactive(v)]
+                if len(active_by_css) == 1 and active_by_css[0] is _v:
+                    promote = True
+            if promote and st.view is not _v:
+                st.view = _v
+                _update_pane_side(st, _v, live_tracked)
         _dump_a11y_once(st)
         _refresh_soon(st)
 
     for w in walk(view):
-        try:
-            if not isinstance(w, Gtk.Widget) or not w.get_mapped():
-                continue
-        except Exception:
+        if not is_widget_alive(w):
             continue
         for sig in selection_signals(w):
             try:
@@ -640,6 +851,20 @@ def _connect_view_signals(st, view):
                 continue
             handlers.append((w, hid))
             names_found.add(sig)
+        # 1.28.3: GtkTreeSelection is a GObject (not a Gtk.Widget child in
+        # walk()), so connect its "changed" signal explicitly for instant
+        # list-view updates across both panes.
+        if isinstance(w, Gtk.TreeView):
+            try:
+                tsel = w.get_selection()
+                if tsel is not None:
+                    hid = tsel.connect(
+                        "changed",
+                        lambda *a, _t=tsel: _on_view_signal(_t, "changed"))
+                    handlers.append((tsel, hid))
+                    names_found.add("GtkTreeSelection::changed")
+            except Exception:
+                pass
 
     # Never register signal handlers on ATK objects: they are often
     # short-lived on folder changes and caused disconnect warnings.
@@ -728,18 +953,12 @@ def _view_ok(self, view):
         self.view = view
         self._a11y_dumps = 0
         if view not in self.tracked_views:
-            try:
-                self.tracked_views[view] = _connect_view_signals(self, view)
-            except Exception:
-                traceback.print_exc()
-                self.tracked_views[view] = []
+            _sync_tracked_views(self, _live_tracked_views(self) + [view])
         _dump_a11y_once(self)
         _refresh_soon(self)
-    # F40 (1.28.1): always ensure the Nemo toolbar toggle is installed and
-    # attached – even if st.view was already set earlier by _live_view or
-    # _on_window_focus, or if Nemo created/rebuilt its toolbar later.
-    if self.toggle_btn is None or self.toggle_btn.get_parent() is None:
-        self._install_toolbar_toggle()
+    # F40 (1.28.1/1.28.3): ensure every live NemoToolbar (left & right
+    # pane in F3 Dual-Pane) has an attached preview toggle button.
+    self._install_toolbar_toggle()
 
 
 PanelState._view_ok = _view_ok
@@ -762,24 +981,20 @@ def _refresh(st, view=None):
             pass
         # Reuse the view already resolved by _reconcile, or resolve the
         # active view across single-pane / F3 dual-pane.
-        if view is None:
+        if view is None or not is_widget_alive(view):
             view = _live_view(st)
-        if view is None:
+        if view is None or not is_widget_alive(view):
             return
         view_dir = _resolve_dir_for_view(st, view)
         names, resolved_dir, strategy = SelectionReader.read_with_dir(
             view, view_dir)
         # If vtable resolved an authoritative parent dir for a pane whose
-        # slot predated get_widget, cache it on the slot/pane too.
+        # slot predated get_widget, cache it WITH destroy cleanup.
         if resolved_dir and resolved_dir != view_dir:
-            slot = view_slot(view)
-            if slot is not None:
-                st.slot_dirs[slot] = resolved_dir
-            pane = view_pane(view)
-            if pane is not None:
-                st.pane_dirs[pane] = resolved_dir
+            _cache_slot_pane_dir(
+                st, view_slot(view), view_pane(view), resolved_dir)
         effective_dir = resolved_dir or view_dir
-        if effective_dir:
+        if effective_dir and len(_live_tracked_views(st)) <= 1:
             st.dir_path = effective_dir
         # Diagnostics per concrete view type, not once per window:
         # Nemo may swap ListView for IconView on view switches.
@@ -873,6 +1088,7 @@ def _on_window_destroyed(window, st):
         st.pane_dirs.clear()
         st.crowbar_dirs.clear()
         st.view = None
+        st.toggle_btns.clear()
         st.toggle_btn = None
     except Exception as e:
         dbg("previewer/_on_window_destroyed: handlers suppressed: %s" % e)
@@ -904,6 +1120,11 @@ def _on_crowbar_placed(crowbar, window, uri, tries):
     st = getattr(window, "_previewer_state", None)
     if st is None or st.destroyed:
         return False
+    try:
+        if crowbar.in_destruction():
+            return False
+    except Exception:
+        return False
     if crowbar.get_parent() is None:
         tries[0] += 1
         return tries[0] < 40  # not placed yet → keep waiting
@@ -913,17 +1134,23 @@ def _on_crowbar_placed(crowbar, window, uri, tries):
     # Only reset selection when the placed crowbar belongs to the active
     # view's slot/pane (or single-pane); background reloads in the inactive
     # pane leave the active preview untouched.
-    if view is not None and new_dir:
+    if view is not None and is_widget_alive(view) and new_dir:
         v_slot = view_slot(view)
         v_pane = view_pane(view)
+        live_count = len(_live_tracked_views(st))
         same_target = (
-            len(st.tracked_views) <= 1
+            live_count <= 1
             or (cb_slot is not None and v_slot is cb_slot)
-            or (cb_pane is not None and v_pane is cb_pane))
+            or (cb_pane is not None and v_pane is cb_pane)
+            or (cb_slot is None and cb_pane is None))
         if same_target:
-            st.dir_path = new_dir
+            if live_count <= 1:
+                st.dir_path = new_dir
             st.last_sel = None
-    _refresh(st, view=view)
+            _refresh(st, view=view)
+            return False
+    if view is not None and is_widget_alive(view):
+        _refresh(st, view=view)
     return False
 
 
@@ -962,7 +1189,8 @@ def _get_widget(self, uri, window):
     new_dir = _uri_to_dir(uri)
     # In single-pane mode clear immediately on folder switch; in Dual-Pane
     # (F3) wait for _on_crowbar_placed so we know which pane navigated.
-    if len(st.tracked_views) <= 1:
+    live_count = len(_live_tracked_views(st))
+    if live_count <= 1:
         if new_dir != st.dir_path:
             st.last_sel = None
             st.panel.set_selection([], new_dir)
