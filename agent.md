@@ -1,6 +1,9 @@
 # 0. Security Audits: Report Only
 When a security audit is requested, inspect only the package and present the verified findings. Do not apply any code fixes unless explicitly instructed to do so.
 
+# 0b. Continuous Maintenance of planned.md
+Keep `planned.md` continuously up to date with every implemented fix, feature, audit, release version, and new proposal so it always reflects the current project state (and stays live in the web preview).
+
 # 1. CRITICAL PRE-REQUISITE: Think Before Coding
 **This is the foundational directive and supersedes all implementation steps.**
 *   **Surface Assumptions:** Never attempt to resolve ambiguity through silent guessing.

@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """
 nemo-previewer-ng
-previewer.py – Version 1.28.4
+previewer.py – Version 1.28.5
 
 Entry point and Nemo integration: injects the preview panel into
 every Nemo window (single-pane and F3 dual-pane), loads the seven
@@ -61,7 +61,7 @@ from previewer_panel import PreviewPanel
 
 # PREVIEWER_VERSION must be identical in all eight modules; the entry
 # point checks loaded modules and warns about outdated copies.
-PREVIEWER_VERSION = "1.28.4"
+PREVIEWER_VERSION = "1.28.5"
 import previewer_util
 import previewer_select
 import previewer_panel

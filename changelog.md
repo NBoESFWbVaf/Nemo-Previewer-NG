@@ -9,6 +9,15 @@ All notable changes to the Nemo Previewer are documented in this file. Format: [
 - Repo cleanup (user decision): the flat module copies in the repository root are gone – the seven `previewer_*.py` modules, `REFERENCE.md` and `po/de.po` live only in the subfolder `nemo-previewer-modules/`, as in the 1.0.0 release tree. The root keeps the entry point `previewer.py`, the docs and the pot file. The INSTALL copy steps now source the modules and the translation catalog from the subfolder (they had referenced root paths that the 1.0.0 tree no longer had). No code change, no version bump – the deployment layout is untouched.
 - Repo cleanup (user decision, follow-up): the two unused duplicate copies `previewer_render_select.py` and `previewer_render_util.py` in `nemo-previewer-modules/` are gone. They were byte-identical leftovers of the module-split era, imported by nothing (the code imports `previewer_select` and `previewer_util`); both were verified byte-identical to the current 1.19.3 modules immediately before deletion, so nothing newer was lost. The real modules are untouched. No code change, no version bump – the deployment layout is untouched.
 
+## \[1.28.5\] – 2026-12-11
+
+### Fixed
+
+- Fixed **B22** (`KeyError: 'children'`) in the `markdown-it-py` → Pango fallback renderer (`previewer_render_text.py`, `previewer_panel.py`):
+  - **Definition list (`dl_open` / `deflist_open`) traversal:** `mdit_py_plugins.deflist` places `dt_open` and `dd_open` directly beneath `dl_open` without an intermediate wrapper item. The previous double loop (`for item in node["children"]: for part in item["children"]`) iterated into `dt_open`'s inline atom token (`{"tok": ...}`, which has no `"children"` key) and deterministically raised `KeyError: 'children'` on every Markdown file containing a definition list (causing silent fallback to the legacy parser). Replaced with a flat `dl_open` walk that handles direct `dt_open`/`dd_open` children, optionally unwraps a single foreign wrapper container, verifies `inline.type == "inline"`, and safely renders atom or nested block nodes via `_mdit_blocks`.
+  - **Defensive child guards across the Pango adapter:** Guarded `_mdit_table_lines` (`table`/`thead`/`tbody`/`tr`/`cell`) and `bullet_list_open`/`ordered_list_open` list-item loops with `.get("children") or []` and `"open" in ...` checks so unexpected plugin atom tokens can never trigger `KeyError: 'children'`.
+  - **Regression selftest (`mdit-pango`):** Extended `python3 previewer_panel.py --selftest` (now 9 fixtures) with a direct `_markdown_mdit_to_pango` check covering YAML front matter, definition lists (gated on `HAVE_DEFLIST`), and GFM tables without going through `_markdown_markup`'s silent legacy fallback.
+
 ## \[1.28.4\] – 2026-12-11
 
 ### Fixed

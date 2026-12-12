@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """
 nemo-previewer-ng
-previewer_render_text.py – Version 1.28.4
+previewer_render_text.py – Version 1.28.5
 
 Text renderers: plain text and source code, structured data
 (JSON/YAML/XML/TOML), Markdown, e-mail, e-books, vCards and the font
@@ -631,18 +631,23 @@ def _mdit_table_lines(node):
     head = None
     styles = []
     rows = []
-    for sec in node["children"]:
-        for tr in sec["children"]:
+    for sec in node.get("children") or []:
+        if "open" not in sec:
+            continue
+        for tr in sec.get("children") or []:
+            if "open" not in tr:
+                continue
             cells = []
             aligns = []
-            for cell in tr["children"]:
+            for cell in tr.get("children") or []:
                 st = ""
                 op = cell.get("open")
                 if op is not None and op.attrs:
                     st = str(op.attrs.get("style") or "")
                 aligns.append(st)
-                inline = (cell["children"][0].get("tok")
-                          if cell["children"] else None)
+                c_kids = cell.get("children") or []
+                inline = (c_kids[0].get("tok")
+                          if c_kids else None)
                 raw = inline.content if inline is not None else ""
                 cells.append(raw.replace("|", "\\|"))
             if head is None:
@@ -756,10 +761,15 @@ def _mdit_blocks(nodes, out, lvl=0, quote=0, tight=False):
                         num = 1
                 if not tight:
                     _md_gap(seg)
-                for item in node["children"]:
-                    done = _mdit_strip_task(item["children"])
+                for item in node.get("children") or []:
+                    if "open" not in item:
+                        _mdit_blocks([item], seg, lvl + 1, quote,
+                                     tight=True)
+                        continue
+                    item_kids = item.get("children") or []
+                    done = _mdit_strip_task(item_kids)
                     body = []
-                    _mdit_blocks(item["children"], body, lvl + 1,
+                    _mdit_blocks(item_kids, body, lvl + 1,
                                  quote, tight=True)
                     if body:
                         if done is None:
@@ -848,30 +858,66 @@ def _mdit_blocks(nodes, out, lvl=0, quote=0, tight=False):
                     if tbl is not None:
                         seg.extend(tbl[0])
             elif ot in ("deflist_open", "dl_open"):
-                # Definitions list (1.12.1): the term renders bold,
-                # the description indented; unknown token shapes
-                # degrade to indented blocks.
+                # Definitions list (1.12.1; B22 in 1.28.5): mdit-py-plugins
+                # places dt_open / dd_open directly under dl_open (no
+                # wrapper item). Unwrap one level only if a foreign wrapper
+                # holds dt/dd containers; never index ["children"] on atoms.
                 if not tight:
                     _md_gap(seg)
-                for item in node["children"]:
-                    for part in item["children"]:
-                        pt = part["open"].type if "open" in part else ""
-                        inline = (part["children"][0].get("tok")
-                                  if part["children"] else None)
-                        if inline is not None and (
-                                pt in ("dt_open", "deflist_title_open")
-                                or "title" in pt):
-                            seg.append("<b>%s</b>" % _mdit_inline(
-                                inline.children or []))
-                        else:
+                parts = []
+                for item in node.get("children") or []:
+                    it = item["open"].type if "open" in item else ""
+                    item_kids = item.get("children") or []
+                    if ("open" in item
+                            and it not in ("dt_open", "dd_open",
+                                           "deflist_title_open",
+                                           "deflist_desc_open")
+                            and "title" not in it
+                            and any(
+                                "open" in c and (
+                                    c["open"].type in (
+                                        "dt_open", "dd_open",
+                                        "deflist_title_open",
+                                        "deflist_desc_open")
+                                    or "title" in c["open"].type)
+                                for c in item_kids)):
+                        parts.extend(item_kids)
+                    else:
+                        parts.append(item)
+                for part in parts:
+                    if "open" not in part:
+                        body = []
+                        _mdit_blocks([part], body, lvl + 1, quote,
+                                     tight=True)
+                        for ln in body:
+                            seg.append("" if ln == "" else "    " + ln)
+                        continue
+                    pt = part["open"].type
+                    p_kids = part.get("children") or []
+                    first_tok = (p_kids[0].get("tok")
+                                 if p_kids else None)
+                    if (first_tok is not None
+                            and first_tok.type == "inline"
+                            and (pt in ("dt_open", "deflist_title_open")
+                                 or "title" in pt)):
+                        seg.append("<b>%s</b>" % _mdit_inline(
+                            first_tok.children or []))
+                        if len(p_kids) > 1:
                             body = []
-                            _mdit_blocks(part["children"], body,
-                                         lvl + 1, quote, tight=True)
+                            _mdit_blocks(p_kids[1:], body, lvl + 1,
+                                         quote, tight=True)
                             for ln in body:
-                                if ln == "":
-                                    seg.append("")
-                                else:
-                                    seg.append("    " + ln)
+                                seg.append("" if ln == "" else "    " + ln)
+                    else:
+                        body = []
+                        sub = (p_kids
+                               if (pt in ("dd_open", "deflist_desc_open")
+                                   or "desc" in pt)
+                               else [part])
+                        _mdit_blocks(sub, body, lvl + 1, quote,
+                                     tight=True)
+                        for ln in body:
+                            seg.append("" if ln == "" else "    " + ln)
             else:
                 # Unknown container (e.g. the footnote block):
                 # render the children like plain blocks.
@@ -7180,7 +7226,7 @@ def _yaml_parse_block(lines, idx, expected_indent, depth):
     return _yaml_parse_scalar(txt), idx + 1
 
 
-PREVIEWER_VERSION = "1.28.4"
+PREVIEWER_VERSION = "1.28.5"
 dbg("previewer_render_text %s loaded (F31: text/markdown/EML/e-book/font; "
     "F7: vCard contact card; F44: syntax highlighting via source_path; "
     "F8: CSV table; F6: SQLite overview; F52: ICS events; "

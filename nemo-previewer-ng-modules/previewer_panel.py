@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """
 nemo-previewer-ng
-previewer_panel.py – Version 1.28.4
+previewer_panel.py – Version 1.28.5
 
 Panel core: file-type dispatch, preview widgets and configuration;
 inherits the toolbar and renderer mixins and paints the panel
@@ -67,8 +67,9 @@ from previewer_render_docs import (
 )
 from previewer_render_text import (
     TextRendererMixin, _FONT_SAMPLE_TEXT,
-    _markdown_to_pango, _markdown_html, _epub_data, _mobi_data,
-    _font_faces, _woff1_to_sfnt, HAVE_MDIT,
+    _markdown_to_pango, _markdown_mdit_to_pango, _markdown_html,
+    _epub_data, _mobi_data,
+    _font_faces, _woff1_to_sfnt, HAVE_MDIT, HAVE_DEFLIST,
     _eml_cid_map, _eml_html_body, _eml_html_doc, _eml_html_sanitize,
 )
 from previewer_toolbar import PreviewToolbarMixin
@@ -2907,7 +2908,7 @@ class PreviewPanel(PreviewToolbarMixin, MediaRendererMixin, DocsRendererMixin,
             dbg("panel/_update_rec_dot: suppressed: %s" % e)
 
 
-PREVIEWER_VERSION = "1.28.4"
+PREVIEWER_VERSION = "1.28.5"
 dbg("previewer_panel %s loaded (F28/F29/F31 core: dispatch, helpers, "
     "config; renderers and toolbar as mixins)"
     % PREVIEWER_VERSION)
@@ -3000,6 +3001,43 @@ def _st_md_test(path):
           and "size='x-large'" in out
           and "Fixture Head" in out
           and out.count("\u2022") >= 2)
+    return ok, out
+
+
+def _st_mdit_pango_fixture(path):
+    # B22: YAML front matter + definition list + GFM table exercised
+    # through the markdown-it-py -> Pango fallback path.
+    text = ("---\n"
+            "title: Fixture\n"
+            "---\n"
+            "\n"
+            "# Heading\n"
+            "\n"
+            "Term One\n"
+            ":   First definition with *emphasis*\n"
+            "\n"
+            "| Col A | Col B |\n"
+            "| ----- | ----- |\n"
+            "| 1     | 2     |\n")
+    with open(path, "w", encoding="utf-8") as fh:
+        fh.write(text)
+
+
+def _st_mdit_pango_test(path):
+    # B22: invoke _markdown_mdit_to_pango directly (not _markdown_markup)
+    # so any KeyError: 'children' fails loudly instead of silently
+    # falling back to the legacy parser.
+    if not HAVE_MDIT:
+        return True, "skipped (markdown-it-py missing)"
+    with open(path, "r", encoding="utf-8") as fh:
+        out = _markdown_mdit_to_pango(fh.read())
+    ok = ("<span foreground='grey'>title: Fixture</span>" in out
+          and "Heading" in out
+          and "Col A" in out)
+    if HAVE_DEFLIST:
+        ok = (ok
+              and "<b>Term One</b>" in out
+              and "    First definition with <i>emphasis</i>" in out)
     return ok, out
 
 
@@ -3237,14 +3275,16 @@ def _st_woff_bomb_test(path):
 
 
 def run_selftest():
-    # F1: regression tests for the file parsers - eight synthetic
-    # fixtures in a temp dir, no Nemo or GTK involved (the four
-    # security/feature fixtures ride along since B25/B27/F87/F89).
+    # F1: regression tests for the file parsers - nine synthetic
+    # fixtures in a temp dir, no Nemo or GTK involved (the five
+    # security/feature fixtures ride along since B22/B25/B27/F87/F89).
     tmpdir = tempfile.mkdtemp(prefix="previewer-selftest-")
     checks = []
     try:
         for name, ext, builder, test in (
                 ("markdown", ".md", _st_md_fixture, _st_md_test),
+                ("mdit-pango", ".md", _st_mdit_pango_fixture,
+                 _st_mdit_pango_test),
                 ("mermaid", ".md", _st_mermaid_fixture,
                  _st_mermaid_test),
                 ("mathjax", ".md", _st_mathjax_fixture,
